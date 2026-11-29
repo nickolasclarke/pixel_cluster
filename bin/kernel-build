@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# kernel-build — build a phone's LineageOS kernel from source, with an optional config fragment, and repack
+# it into that phone's running boot.img. The ramdisk, cmdline, dtb, OS version and patch level stay the
+# base image's; only the kernel changes.
+# Refuses before building if the base image's kernel came from a different commit than the source, and
+# before repacking if any =y option in the fragment did not land in the built .config.
+#
+# Usage: bin/kernel-build [--fragment <file>] <kernel-src> <base-boot.img> <out-dir>
+#   writes <out-dir>/boot.img and <out-dir>/obj/.config; the build log goes to the file named at the end.
+# Env: CLANG_DIR      AOSP clang whose bin/ goes first on PATH (default ~/kernel-work/toolchain/clang-r596125)
+#      HOSTTOOLS_DIR  flex/bison/m4 unpacked from Ubuntu debs (default ~/kernel-work/hosttools/root)
+#      MKBOOTIMG_DIR  LineageOS system/tools/mkbootimg checkout (default ~/kernel-work/tools/mkbootimg)
+#      DEFCONFIGS     (default "vendor/kona-perf_defconfig vendor/oplus.config", the sm8250 LineageOS configs)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck disable=SC1091
+source bin/lib.sh
+
+FRAG=""; POS=()
+while [ $# -gt 0 ]; do case "$1" in
+  --fragment) FRAG=$(realpath "$2"); shift 2 ;;
+  -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) POS+=("$1"); shift ;;
+esac; done
+[ ${#POS[@]} -eq 3 ] || die "usage: bin/kernel-build [--fragment <file>] <kernel-src> <base-boot.img> <out-dir>"
+SRC=$(realpath "${POS[0]}"); BASE=$(realpath -m "${POS[1]}"); OUT=$(realpath -m "${POS[2]}")
+CLANG_DIR=${CLANG_DIR:-$HOME/kernel-work/toolchain/clang-r596125}
+HOSTTOOLS_DIR=${HOSTTOOLS_DIR:-$HOME/kernel-work/hosttools/root}
+MKBOOTIMG_DIR=${MKBOOTIMG_DIR:-$HOME/kernel-work/tools/mkbootimg}
+DEFCONFIGS=${DEFCONFIGS:-vendor/kona-perf_defconfig vendor/oplus.config}
+OBJ=$OUT/obj; UNPACK=$OUT/base-unpacked
+mkdir -p "$OBJ" "$UNPACK"
+
+# 1. the base image must come from this source commit, or its ramdisk and dtb do not match the new kernel
+python3 "$MKBOOTIMG_DIR/unpack_bootimg.py" --boot_img "$BASE" --out "$UNPACK" --format=mkbootimg > "$OUT/mkbootimg.args"
+KVER=$(strings "$UNPACK/kernel" | grep -m1 'Linux version [0-9]' || true)
+SHA=$(git -C "$SRC" rev-parse HEAD)
+[ "$(kernel_matches_base "$KVER" "$SHA")" = yes ] || die "base image kernel is not from ${SHA:0:12}: ${KVER:-no version string}"
+echo "base matches ${SHA:0:12}"
+
+# 2. configure (LineageOS's flags for this kernel: LLVM=1 LLVM_IAS=1, TARGET_BOARD_PLATFORM=kona), then
+#    append the fragment; Kconfig takes the last assignment and olddefconfig settles dependencies
+export PATH="$CLANG_DIR/bin:$HOSTTOOLS_DIR/usr/bin:$PATH"
+export BISON_PKGDATADIR="$HOSTTOOLS_DIR/usr/share/bison" M4="$HOSTTOOLS_DIR/usr/bin/m4"
+MAKE=(make -C "$SRC" O="$OBJ" ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_BOARD_PLATFORM=kona)
+# shellcheck disable=SC2086  # DEFCONFIGS is a list of make targets
+"${MAKE[@]}" $DEFCONFIGS >>"$LOG_FILE" 2>&1 || die "defconfig failed (see $LOG_FILE)"
+if [ -n "$FRAG" ]; then
+  cat "$FRAG" >> "$OBJ/.config"
+  "${MAKE[@]}" olddefconfig >>"$LOG_FILE" 2>&1 || die "olddefconfig failed (see $LOG_FILE)"
+  MISSING=$(config_missing "$FRAG" "$OBJ/.config")
+  [ -z "$MISSING" ] || die "options requested but not built in (unmet Kconfig dependencies?): $(echo "$MISSING" | tr '\n' ' ')"
+fi
+
+# 3. build the kernel image only: the dtb is the base image's, since the device tree is unchanged
+"${MAKE[@]}" -j"$(nproc)" Image >>"$LOG_FILE" 2>&1 || die "kernel build failed (see $LOG_FILE)"
+echo "built $(strings "$OBJ/arch/arm64/boot/Image" | grep -m1 'Linux version [0-9]' | cut -d' ' -f3 || true)"
+
+# 4. repack: the base image's own mkbootimg arguments, with the new kernel (mkbootimg takes the last --kernel)
+eval "set -- $(cat "$OUT/mkbootimg.args")"
+python3 "$MKBOOTIMG_DIR/mkbootimg.py" "$@" --kernel "$OBJ/arch/arm64/boot/Image" --output "$OUT/boot.img"
+echo "wrote $OUT/boot.img"
+echo "log: $LOG_FILE"

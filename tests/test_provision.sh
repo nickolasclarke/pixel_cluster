@@ -34,3 +34,8 @@ calls=$(pa_run SERIAL123)
 assert_eq "yes" "$(echo "$calls" | grep -q -- '-s SERIAL123 tcpip 5555' && echo yes)" "provision over USB turns on network adb on 5555"
 calls=$(pa_run SERIAL123 1)
 assert_eq "0" "$(echo "$calls" | grep -c 'device_config')" "provision stops when adb tcpip fails"
+# A native phone (Docker in a chroot) is set up by bin/native-provision. phone-provision on it would restart
+# adbd, start the stopped Podroid VM, and repoint the native Dokploy record at the guest.
+pf=$(mktemp); echo "REALSERIAL oneplus-8t-native native" > "$pf"
+calls=$(PHONES_FILE="$pf" pa_run SERIAL123); rm -f "$pf"
+assert_eq "" "$(echo "$calls" | grep -E ' install | tcpip |device_config|START_VM')" "provision refuses a native phone before changing anything"

@@ -130,6 +130,32 @@ dk_get() { # <path?query>
 dk_post() { # <path> <json-body>
   curl -sf -m 600 -X POST -H "x-api-key: $(dokploy_token)" -H 'Content-Type: application/json' -d "$2" "$DOKPLOY_URL/api/$1"
 }
+DOKPLOY_SSHKEY_ID="46etDVagTkjFQka2nEbhV"   # Dokploy ssh key "pixel_6", installed in every node
+dokploy_ensure_server() { # <name> <ip> <port> <description> → serverId. Creates the deploy server (root,
+  # DOKPLOY_SSHKEY_ID) when Dokploy has none by that name, updates its IP when it moved, else leaves it.
+  # What it did goes to stderr; setup and validate stay with the caller. Any API failure dies: callers use
+  # SID=$(...), where set -e does not reach inside the function.
+  local servers sid cur fields
+  servers=$(mktemp); dk_get server.all > "$servers" || { rm -f "$servers"; die "cannot list Dokploy servers"; }
+  sid=$(find_server_id "$servers" "$1"); rm -f "$servers"
+  fields=$(python3 -I -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "description": sys.argv[4], "ipAddress": sys.argv[2],
+    "port": int(sys.argv[3]), "username": "root", "sshKeyId": sys.argv[5], "serverType": "deploy"})[1:-1])' "$1" "$2" "$3" "$4" "$DOKPLOY_SSHKEY_ID")
+  if [ -z "$sid" ]; then
+    sid=$(dk_post server.create "{$fields}" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["serverId"])' 2>/dev/null) \
+      || die "Dokploy server.create failed for $1"
+    [ -n "$sid" ] || die "Dokploy server.create returned no serverId for $1"
+    echo "   created server $sid" >&2
+  else
+    cur=$(dk_get "server.one?serverId=$sid" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["ipAddress"])' 2>/dev/null) \
+      || die "Dokploy server.one failed for $sid"
+    if [ "$cur" != "$2" ]; then
+      # the REST server.update needs every field, including serverType (runbook)
+      dk_post server.update "{\"serverId\": \"$sid\", $fields}" >/dev/null || die "Dokploy server.update failed for $sid"
+      echo "   updated server IP $cur -> $2" >&2
+    else echo "   server exists: $sid" >&2; fi
+  fi
+  echo "$sid"
+}
 
 # --- phone-status helpers ---
 
@@ -229,6 +255,19 @@ ts_ping_result() { # <tailscale ping output> → "<ms> direct|derp", or "- timeo
 ping_avg_ms() { # <iputils ping output> → average rtt rounded to ms, or "-" when every packet was lost
   printf '%s\n' "$1" | awk -F/ '/^rtt / { printf "%.0f\n", $5; found = 1 } END { if (!found) print "-" }'
 }
+icmp_ping_result() { # <busybox ping output> → "<ms> icmp", or "- timeout" when no reply came back. A native
+  # node's chroot has no tailscale CLI, so its probe of the box is a plain ping through the Android VPN.
+  printf '%s\n' "$1" | awk '/ bytes from / { for (i = 1; i <= NF; i++) if ($i ~ /^time=/) { sub(/^time=/, "", $i); printf "%.0f icmp\n", $i }
+      found = 1; exit } END { if (!found) print "- timeout" }'
+}
+
+# --- pins/phones node kinds: "<serial> <name> <podroid|native>" ---
+phone_kind() { # <serial> <phones-file> → podroid|native, the third column of the phone's line
+  awk -v s="$1" '$1==s {print $3; exit}' "$2"
+}
+android_node_name() { # <pins name> → the phone's own Tailscale node: the name without -podroid or -native
+  local n=${1%-podroid}; echo "${n%-native}"
+}
 
 # --- podroid-upgrade helpers ---
 containers_missing() { # <names-before-file> <names-after-file> → names in before that are not in after
@@ -236,4 +275,50 @@ containers_missing() { # <names-before-file> <names-after-file> → names in bef
   # those by service and slot.
   local key='s/\.([0-9]+)\.[a-z0-9]{25}$/.\1/'
   comm -23 <(sed -E "$key" "$1" | sort -u) <(sed -E "$key" "$2" | sort -u)
+}
+
+# --- native Docker: kernel-build helpers ---
+config_missing() { # <fragment-file> <dotconfig-file> → CONFIG_* names the fragment sets =y that are not =y
+  # in the built .config, one per line in fragment order. Kconfig silently drops an option whose
+  # dependencies are unmet, so this is how a build learns that a requested option did not land.
+  local opt
+  sed -n 's/^\(CONFIG_[A-Za-z0-9_]*\)=y$/\1/p' "$1" | while read -r opt; do
+    grep -qx "$opt=y" "$2" || echo "$opt"
+  done
+}
+kernel_matches_base() { # <kernel-version-string> <source-sha> → yes|no: the base boot.img's kernel was built
+  # from this commit (LineageOS appends -g<first 12 of the sha> to the version)
+  case "$1" in *"-g${2:0:12}"*) echo yes ;; *) echo no ;; esac
+}
+
+# --- native nodes: Docker in an Alpine chroot ---
+alpine_minirootfs_entry() { # <latest-releases.yaml> → "<file> <sha256>" of the minirootfs, or exit 1
+  python3 -I - "$1" <<'PY'
+import re, sys
+for block in open(sys.argv[1]).read().split("\n-\n"):
+    if re.search(r"^\s*flavor: alpine-minirootfs\s*$", block, re.M):
+        f = re.search(r"^\s*file: (\S+)", block, re.M); s = re.search(r"^\s*sha256: ([0-9a-f]{64})", block, re.M)
+        if f and s: print(f.group(1), s.group(1)); sys.exit(0)
+sys.exit(1)
+PY
+}
+dokploy_setup_until_ready() { # <serverId> — validate (the Dokploy box sshes into the node); when its main
+  # directory or traefik is missing, run server.setup (async on Dokploy's side) and poll until both are up.
+  # Exit 1 if validate cannot reach the node or setup never completes.
+  local tries=${DOKPLOY_SETUP_TRIES:-90} poll=${DOKPLOY_SETUP_POLL:-10} v
+  v=$(dk_get "server.validate?serverId=$1") || die "dokploy cannot ssh to server $1 (validate failed)"
+  dokploy_server_ready "$v" && return 0
+  echo "   running dokploy setup (apk on the China mirror takes minutes)" >&2
+  dk_post server.setup "{\"serverId\":\"$1\"}" >/dev/null || true
+  for _ in $(seq 1 "$tries"); do sleep "$poll"; dokploy_server_ready "$(dk_get "server.validate?serverId=$1")" && return 0; done
+  die "dokploy setup did not complete; check the server's deployments in Dokploy"
+}
+dokploy_public_key() { # → the public half of Dokploy's deploy key (DOKPLOY_SSHKEY_ID)
+  dk_get sshKey.all | python3 -I -c 'import sys,json; print([k for k in json.load(sys.stdin) if k["sshKeyId"]==sys.argv[1]][0]["publicKey"].strip())' "$DOKPLOY_SSHKEY_ID"
+}
+operator_public_key() { # → this laptop's key, which every node also trusts for root
+  cat ~/.ssh/id_ed25519.pub 2>/dev/null || cat ~/.ssh/id_rsa.pub 2>/dev/null || die "no ~/.ssh/id_ed25519.pub or id_rsa.pub: the operator key is installed in every node"
+}
+node_authorized_keys() { # → a node's /root/.ssh/authorized_keys: Dokploy's key, then the operator's
+  dokploy_public_key && operator_public_key
 }

@@ -25,9 +25,12 @@ ADB_TARGET=$SERIAL; SERIAL=$(adb_real_serial "$ADB_TARGET"); [ -n "$SERIAL" ] ||
 
 HS_USER_ID=1   # headscale user "nick"
 HS_URL="https://hs.nclar.ke"; HS_KEYFILE="$HOME/.config/pixel_cluster/headscale-api-key"; HS_CMD="$HOME/repos/headscale-cn/commands/hs"
-DOKPLOY_SSHKEY_ID="46etDVagTkjFQka2nEbhV"
 MODEL=$(adb -s "$ADB_TARGET" shell getprop ro.product.model | tr -d '\r')
-NAME=$(phone_node_name "$MODEL" "$SERIAL" pins/phones)
+PHONES=${PHONES_FILE:-pins/phones}
+NAME=$(phone_node_name "$MODEL" "$SERIAL" "$PHONES")
+# a native phone runs Docker in a chroot (bin/native-provision): this script would restart adbd, start its
+# stopped Podroid VM and repoint the native Dokploy record at the guest
+[ "$(phone_kind "$SERIAL" "$PHONES")" != native ] || die "$NAME is a native node: use bin/native-provision $ADB_TARGET"
 step() { echo "== $*"; log "$*"; }
 
 # 1. APKs ----------------------------------------------------------------------------------
@@ -117,8 +120,8 @@ gsh() { # run a command in the guest
 
 # 5. Guest configuration (one idempotent remote script) --------------------------------------
 step "5 guest packages, sshd:$GUEST_SSH_PORT, keys, cron, forwards"
-DOKPLOY_PUB=$(dk_get sshKey.all | python3 -I -c 'import sys,json; print([k for k in json.load(sys.stdin) if k["sshKeyId"]==sys.argv[1]][0]["publicKey"].strip())' "$DOKPLOY_SSHKEY_ID")
-OPERATOR_PUB=$(cat ~/.ssh/id_ed25519.pub 2>/dev/null || cat ~/.ssh/id_rsa.pub 2>/dev/null) || die "no ~/.ssh/id_ed25519.pub or id_rsa.pub: the operator key is installed in every guest"
+DOKPLOY_PUB=$(dokploy_public_key)
+OPERATOR_PUB=$(operator_public_key)
 KEEPALIVE_B64=$(base64 -w0 guest/tailnet-keepalive)
 SWAP_B64=$(base64 -w0 guest/ensure-swap)
 DAEMON_JSON=$(docker_daemon_json_overlay2 "$(gsh "cat /etc/docker/daemon.json 2>/dev/null" </dev/null)")
@@ -208,7 +211,7 @@ else
   printf '%s' "$KEY" | gsh "umask 077; cat > /tmp/.authkey; tailscale up --login-server $HS_URL --authkey file:/tmp/.authkey --hostname $NAME --accept-dns=false; rc=\$?; rm -f /tmp/.authkey; exit \$rc" >>"$LOG_FILE" 2>&1 || die "tailscale up failed in the guest (see $LOG_FILE)"
   echo "   joined"
 fi
-grep -q "^$SERIAL " pins/phones 2>/dev/null || echo "$SERIAL $NAME" >> pins/phones
+grep -q "^$SERIAL " "$PHONES" 2>/dev/null || echo "$SERIAL $NAME podroid" >> "$PHONES"
 TS_JSON=$(mktemp); trap 'rm -f "$ASKPASS" "$TS_JSON"; adb -s "$ADB_TARGET" forward --remove "tcp:$LOCAL_PORT" >/dev/null 2>&1' EXIT
 IP=""
 for _ in $(seq 1 24); do tailscale status --json > "$TS_JSON" 2>/dev/null; IP=$(node_ip_by_hostname "$TS_JSON" "$NAME" 2>/dev/null) && break; sleep 5; done
@@ -218,25 +221,7 @@ echo "   $NAME is $IP"
 
 # 7. Dokploy server record, validate, setup -----------------------------------------------------
 step "7 dokploy server"
-SERVERS=$(mktemp); dk_get server.all > "$SERVERS"
-SID=$(find_server_id "$SERVERS" "$NAME"); rm -f "$SERVERS"
-if [ -z "$SID" ]; then
-  SID=$(dk_post server.create "{\"name\":\"$NAME\",\"description\":\"$MODEL $SERIAL Podroid guest\",\"ipAddress\":\"$IP\",\"port\":$GUEST_SSH_PORT,\"username\":\"root\",\"sshKeyId\":\"$DOKPLOY_SSHKEY_ID\",\"serverType\":\"deploy\"}" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["serverId"])')
-  echo "   created server $SID"
-else
-  echo "   server exists: $SID"
-  CUR_IP=$(dk_get "server.one?serverId=$SID" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["ipAddress"])')
-  if [ "$CUR_IP" != "$IP" ]; then
-    dk_post server.update "{\"serverId\":\"$SID\",\"name\":\"$NAME\",\"description\":\"$MODEL $SERIAL Podroid guest\",\"ipAddress\":\"$IP\",\"port\":$GUEST_SSH_PORT,\"username\":\"root\",\"sshKeyId\":\"$DOKPLOY_SSHKEY_ID\",\"serverType\":\"deploy\"}" >/dev/null
-    echo "   updated server IP $CUR_IP -> $IP"
-  fi
-fi
-V=$(dk_get "server.validate?serverId=$SID") || die "dokploy cannot ssh to $IP:$GUEST_SSH_PORT (validate failed)"
-if ! dokploy_server_ready "$V"; then
-  echo "   running dokploy setup (apk on the China mirror takes minutes)"
-  dk_post server.setup "{\"serverId\":\"$SID\"}" >/dev/null || true
-  for _ in $(seq 1 90); do sleep 10; dokploy_server_ready "$(dk_get "server.validate?serverId=$SID")" && break; done
-  dokploy_server_ready "$(dk_get "server.validate?serverId=$SID")" || die "dokploy setup did not complete; check the server's deployments in Dokploy"
-fi
+SID=$(dokploy_ensure_server "$NAME" "$IP" "$GUEST_SSH_PORT" "$MODEL $SERIAL Podroid guest")
+dokploy_setup_until_ready "$SID"
 echo "$NAME $IP $SID validated"
 echo "log: $LOG_FILE"

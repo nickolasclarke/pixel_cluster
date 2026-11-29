@@ -15,6 +15,7 @@ source bin/lib.sh
 usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
 CMD=${1:-}; FILE=${2:-$HOME/.local/state/pixel_cluster/soak.tsv}
 INTERVAL=${SOAK_INTERVAL:-300}
+PHONES=${PHONES_FILE:-pins/phones}
 WD=/data/local/tmp/podroid-watchdog
 COLUMNS_TSV="time phone laptop_gw screen lan_ms android_ms android_path guest_ms guest_path ssh uptime_s tailscaled_pid guest_mem_mb load1 box_ms box_path android_mem_mb watchdog wd_restarts dokploy"
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -23,10 +24,14 @@ field() { # <key> <key=value lines> → value, or "-"
   local v; v=$(printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1); echo "${v:--}"
 }
 
-probe_phone() { # <guest node name> <tailscale status json> <dokploy servers json> <laptop_gw> → one TSV line
-  local name=$1 ts=$2 servers=$3 gw=$4 android aip gip target ph g lan sid dk a_ms a_path g_ms g_path b_ms b_path
-  android=${name%-podroid}
-  aip=$(node_ip_by_hostname "$ts" "$android" 2>/dev/null); gip=$(node_ip_by_hostname "$ts" "$name" 2>/dev/null)
+probe_phone() { # <pins name> <podroid|native> <tailscale status json> <dokploy servers json> <laptop_gw> → one TSV line
+  # A native phone runs Docker in a chroot that shares Android's network: its "guest" is reached on the
+  # Android node's address, it has no tailscaled of its own, and it probes the box with a plain ping.
+  local name=$1 kind=$2 ts=$3 servers=$4 gw=$5 android aip gip target ph g lan sid dk a_ms a_path g_ms g_path b_ms b_path box_probe
+  android=$(android_node_name "$name")
+  aip=$(node_ip_by_hostname "$ts" "$android" 2>/dev/null)
+  if [ "$kind" = native ]; then gip=$aip; box_probe="echo tsd=-; ping -c 1 -W 5 $DOKPLOY_BOX_IP 2>&1"
+  else gip=$(node_ip_by_hostname "$ts" "$name" 2>/dev/null); box_probe="echo tsd=\$(pidof tailscaled); tailscale ping -c 1 --timeout 5s $DOKPLOY_BOX_IP 2>&1"; fi
   target="$aip:5555"
   adb devices | grep -q "^${target}[[:space:]]*device" || timeout 10 adb connect "$target" >/dev/null 2>&1
   ph=$(timeout 15 adb -s "$target" shell "echo lan=\$(ip -4 -o addr show wlan0 | awk '{print \$4}' | cut -d/ -f1)
@@ -38,19 +43,25 @@ probe_phone() { # <guest node name> <tailscale status json> <dokploy servers jso
   lan=-; [ -n "${LAN_IP[$name]:-}" ] && lan=$(ping_avg_ms "$(ping -c 3 -i 0.5 -W 3 "${LAN_IP[$name]}" 2>/dev/null)")
   g=$(timeout 25 ssh "${SSHO[@]}" -p "$GUEST_SSH_PORT" "root@$gip" "echo ssh=ok
     echo uptime=\$(cut -d. -f1 /proc/uptime)
-    echo tsd=\$(pidof tailscaled)
     echo mem=\$(( \$(grep MemAvailable /proc/meminfo | awk '{print \$2}') / 1024 ))
     echo load=\$(cut -d' ' -f1 /proc/loadavg)
-    tailscale ping -c 1 --timeout 5s $DOKPLOY_BOX_IP 2>&1" 2>/dev/null)
+    $box_probe" 2>/dev/null)
   sid=$(find_server_id "$servers" "$name")
   if [ -z "$sid" ]; then dk=noserver; else dk=$(dokploy_validate_state "$sid"); fi
   read -r a_ms a_path <<< "$(ts_ping_result "$(timeout 10 tailscale ping -c 1 --timeout 5s "$aip" 2>&1)")"
-  read -r g_ms g_path <<< "$(ts_ping_result "$(timeout 10 tailscale ping -c 1 --timeout 5s "$gip" 2>&1)")"
-  read -r b_ms b_path <<< "$(ts_ping_result "$g")"
+  if [ "$kind" = native ]; then
+    g_ms=-; g_path=-   # the guest is the Android node, already pinged above
+    read -r b_ms b_path <<< "$(icmp_ping_result "$g")"
+  else
+    read -r g_ms g_path <<< "$(ts_ping_result "$(timeout 10 tailscale ping -c 1 --timeout 5s "$gip" 2>&1)")"
+    read -r b_ms b_path <<< "$(ts_ping_result "$g")"
+  fi
+  local wd=- wd_restarts=-   # no Podroid watchdog on a native phone
+  if [ "$kind" != native ]; then wd_restarts=$(field wd_restarts "$ph"); [ -n "$ph" ] && wd=$(field wd "$ph"); fi
   printf '%s\t' "$(date +%FT%T)" "$name" "$gw" "$(field screen "$ph")" "$lan" "$a_ms" "$a_path" "$g_ms" "$g_path" \
     "$( [ "$(field ssh "$g")" = ok ] && echo ok || echo fail)" "$(field uptime "$g")" "$(field tsd "$g")" \
     "$(field mem "$g")" "$(field load "$g")" "$b_ms" "$b_path" \
-    "$(field mem "$ph")" "$( [ -n "$ph" ] && field wd "$ph" || echo -)" "$(field wd_restarts "$ph")"
+    "$(field mem "$ph")" "$wd" "$wd_restarts"
   echo "$dk"
 }
 
@@ -64,9 +75,9 @@ run() {
     gw=down; ping -c 1 -W 3 "$(ip route show default | awk '{print $3; exit}')" >/dev/null 2>&1 && gw=ok
     tailscale status --json > "$tsj" 2>/dev/null || echo '{}' > "$tsj"
     dk_get server.all > "$srv" 2>/dev/null || echo '[]' > "$srv"
-    while read -r _ name <&3; do
-      [ -n "$name" ] && probe_phone "$name" "$tsj" "$srv" "$gw" >> "$FILE"
-    done 3< pins/phones
+    while read -r _ name kind <&3; do
+      [ -n "$name" ] && probe_phone "$name" "$kind" "$tsj" "$srv" "$gw" >> "$FILE"
+    done 3< "$PHONES"
     sleep "$INTERVAL"
   done
 }

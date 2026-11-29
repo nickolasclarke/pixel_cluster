@@ -758,3 +758,102 @@ Node `oneplus-8t-podroid` (100.64.0.6), Android node `oneplus-8t` (100.64.0.8), 
   AC (battery at 80% of design capacity).
 - The phone's boot, dtbo and vbmeta images (slot b, the 20261106 build) are backed up in
   `~/kernel-work/backup-8t/`.
+- **Spike 0 for native Docker (2026-11-29): Dokploy reaches a chroot through the Android node.**
+  - Setup: an Alpine 3.24.4 chroot under `adb root` on the stock kernel, sshd on 2222 (key only), and a
+    temporary Dokploy record pointing at the Android node `oneplus-8t` (100.64.0.8:2222).
+  - `server.validate` every 5 min:
+    - keepalive on (chroot pings 100.64.0.7 every 20 s): 7/7 answered (HTTP 200)
+    - keepalive stopped: first call still answered on the warm path, then 3/3 failed with HTTP 400
+    - keepalive restarted: answering again within 75 s
+  - Root's traffic (uid 0) does route into the Tailscale VPN (`ip route get 100.64.0.7 uid 0` → `tun1`).
+    A single cold ping gets no reply (the box answers via the phone's home relay cn); repeated pings form
+    the direct path.
+  - Decision: the design's main path (no tailscaled in the chroot), with the keepalive required.
+    `native/docker-node keepalive` does this.
+- **Android cgroups (stock kernel, read-only):** cgroup2 at `/sys/fs/cgroup` holds memory (the root offers
+  only `memory`; freezer through `cgroup.freeze`). cpu, cpuset (`noprefix`), blkio and schedtune stay on v1
+  under `/dev`. `CGROUP_BPF=y`. Docker in cgroup v2 mode on Android's tree is the first thing to try on
+  the Docker kernel.
+
+## Native Docker on the 8T (2026-11-29, issue #3)
+
+Docker 29.9.3 in an Alpine 3.24 chroot (`/data/docker-node/root`) on the custom kernel
+(`kernel/docker.config`). Found by experiment under `adb root` on the fastboot-booted Docker kernel, then
+encoded in `native/docker-node` and `bin/native-provision`. Each step and the error that called for it:
+
+| Step | Error without it |
+|---|---|
+| Docker's ext4 loop image (`/data/docker-node/docker.ext4`) labelled `u:object_r:vold_data_file:s0` | `avc: denied { read } … scontext=u:r:kernel tcontext=…system_data_root_file`; the loop device cannot read a plain /data file. `vold_data_file` is Android's OBB/ASEC loop-image type. |
+| The chroot bound onto itself before any other mount | runc: `mount dst=/, flags=MS_REC\|MS_SLAVE: invalid argument` |
+| `/sys` bound recursively | `iptables -N …: No chain/target/match by that name`. netd's rules use `-m bpf --object-pinned /sys/fs/bpf/netd_shared/…`, and the kernel re-resolves those paths in the caller's root on every table rewrite. Alpine's iptables works in an empty netns, so it was never the binary. |
+| cgroup v2 = Android's `/sys/fs/cgroup`, `+pids` in `cgroup.subtree_control` | Docker runs in v2 mode with memory and pids. cpu, cpuset and io stay on Android's v1 (`/dev/cpuctl`, `/dev/cpuset`), so Docker warns that cpu/cpuset/io limits are unsupported. The cpuset `noprefix` problem never arises. |
+| `DOCKER_RAMDISK=true` for dockerd | runc: `pivot_root .: invalid argument` (pivot_root refuses a chrooted caller). Containers switch root with chroot instead: weaker isolation against a hostile container with CAP_SYS_CHROOT. |
+| Alpine's `iptables-legacy`, first on Docker's PATH (`/usr/local/sbin`) | The kernel has no nf_tables. Android's own iptables works but lacks the `ipvs` match, so swarm ingress fails (`-m ipvs --ipvs … SNAT`). |
+| netd's lock `/system/etc/xtables.lock` bound onto the chroot's `/run/xtables.lock` | Legacy iptables rewrites whole tables; without the shared lock, Docker's and netd's rewrites can interleave and drop rules. |
+| `ip rule` 21000/21001 `iif docker0\|docker_gwbridge lookup <VPN table>`, 21002/21003 the same `lookup wlan0`, 21004 `lookup main` | Android routes by policy and has no rule for forwarded traffic. Containers get no route out (`Network is unreachable`), and replies to tailnet clients leave through Wi-Fi. The VPN table is the one holding 100.100.100.100 (`tun1` today); it exists only once Tailscale is up, so the keepalive re-asserts the rules. |
+| Chroot DNS = the Wi-Fi gateway | Mainland resolvers poison foreign names (see the guests). |
+| apk from mirrors.aliyun.com, rewritten with the chroot's busybox sed | Android's toybox sed ignores `\?`, so apk stayed on dl-cdn and crawled at about 10 KB/s through the US tunnel. |
+
+Verified with all of the above, before Magisk:
+- `docker run` works.
+- Bridge and overlay (VXLAN) containers reach the internet.
+- `docker swarm init` works.
+- A swarm service published on 31001 answers on the LAN address and on the tailnet address (100.64.0.8).
+- The phone's own app traffic still routes as before.
+
+### Magisk on the Docker kernel (2026-11-29)
+
+- **Magisk v31.1:** `Magisk-v31.1.apk` from the GitHub release, sha256
+  `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7` (the release API's digest). Kept in
+  `~/phone-images/magisk-v31.1/`.
+- **Patching** without the app's file picker:
+  1. Copy `assets/boot_patch.sh` and `assets/util_functions.sh` from the APK, and
+     `lib/arm64-v8a/lib{magiskinit,magisk,magiskboot,init-ld}.so` renamed without `lib`/`.so`, into one
+     directory on the phone with the boot image.
+  2. As root, run `sh boot_patch.sh boot.img`. It writes `new-boot.img`.
+- **Test, then flash:** `fastboot boot` the patched image first. Then `fastboot flash boot_b boot-magisk.img`
+  (`~/kernel-work/out-docker/`, sha256 `3fa27e82…`).
+- **Restore:** `fastboot flash boot_b ~/kernel-work/backup-8t/boot_b-20261106.img` (LineageOS 20261106
+  stock).
+- **First launch needs a tap.** After a fastboot flash, Magisk logs "Magisk environment incomplete, abort"
+  and skips boot scripts until the app's "Requires additional setup" dialog is accepted (OK, then it
+  reboots). That fills `/data/adb/magisk/`.
+- **Root:** boot scripts in `/data/adb/service.d/` run at late_start as uid 0 in `u:r:magisk:s0`. For a
+  root shell, use `adb root` (LineageOS userdebug); no su grant is needed.
+
+### Native node live (2026-11-29)
+
+- `bin/native-provision ff254ff7` creates Dokploy server `oneplus-8t-native` (`ijvDpCYS0lcCN9Ct_DBUK`) at
+  the Android node 100.64.0.8:2222 and runs Dokploy's setup. A second run takes 10 s and changes nothing.
+  The on-device runs found four bugs, each fixed test-first:
+  - mount returned failure while Wi-Fi had no gateway yet, so Docker never started;
+  - `pgrep || setsid … &` kept adb's output open under mksh;
+  - Dokploy's setup is bash, run through root's login shell (ash in Alpine), so it exited 1 at once;
+  - `pidof` misses OpenSSH's retitled listener.
+- Smoke test: Dokploy's API deployed `nginx:alpine` (app `native-smoke`, swarm ingress 30000 → 80). It
+  answered 200 at `http://100.64.0.8:30000/` and on the LAN address.
+- Unattended `adb reboot`, back with no hands:
+
+  | Check | Back after |
+  |---|---|
+  | adb over the tailnet | 65 s |
+  | SSH and `dokploy-traefik` | 76 s |
+  | Smoke test | 76 s |
+  | Dokploy validate | 83 s |
+
+  Network adb comes back from `persist.adb.tcp.port=5555`, which closes issue #1 on rooted phones.
+- The Podroid VM on the 8T is stopped and its "Start VM on boot" is off. The app and its Dokploy record
+  `oneplus-8t-podroid` stay until the 7-day soak passes (plan Task 10). `pins/phones` now lists the 8T as
+  `oneplus-8t-native native`.
+
+### Updating LineageOS on a native node (deliberate; the updater stays disabled)
+
+1. Pick a LineageOS build. Its `build-manifest.xml` on download.lineageos.org names the
+   `android_kernel_oneplus_sm8250` commit: check that commit out (the TUNA mirror is fastest from here).
+2. Run `bin/kernel-build --fragment kernel/docker.config <src> <that build's boot.img> <out>`. It refuses a
+   base image from another commit, and any fragment option Kconfig drops.
+3. `fastboot boot <out>/boot.img`, then check Wi-Fi, Bluetooth, adb and `/proc/config.gz`.
+4. Patch the image with Magisk's `boot_patch.sh` on the phone (see above), `fastboot boot` the result, then
+   flash it to the active slot.
+5. Install the matching LineageOS build in the same sitting: sideload it, or re-enable the updater for
+   one update and disable it again. Then reflash the boot image from step 4, since the update overwrote it.
