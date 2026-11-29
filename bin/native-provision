@@ -42,7 +42,7 @@ fi
 
 step "2 docker storage ($IMG_SIZE sparse ext4 loop image)"
 if rsh test -f "$IMG"; then echo "   present (never re-created)"; else
-  rsh "truncate -s $IMG_SIZE $IMG && mke2fs -q -t ext4 -F $IMG" || die "could not create $IMG"
+  rsh "truncate -s $IMG_SIZE $IMG && mke2fs -q -t ext4 -F $IMG && chmod 600 $IMG" || die "could not create $IMG"
   echo "   created $IMG"
 fi
 

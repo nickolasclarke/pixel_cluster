@@ -26,3 +26,4 @@ STUB
 }
 assert_eq "" "$(np_run yes | grep -E 'truncate|mke2fs')" "native-provision never re-creates an existing loop image"
 assert_eq "yes" "$(np_run no | grep -q 'truncate -s 64G /data/docker-node/docker.ext4' && echo yes)" "native-provision creates a missing loop image"
+assert_eq "yes" "$(np_run no | grep 'truncate -s 64G' | grep -q 'chmod 600 /data/docker-node/docker.ext4' && echo yes)" "native-provision makes a new loop image readable by root only"
