@@ -36,9 +36,12 @@ if rsh test -x "$ROOT/bin/busybox"; then echo "   present"; else
   verify_sha256 "$CACHE/$FILE" "$SUM" || die "$FILE does not match its published sha256 (deleted)"
   adb -s "$ADB_TARGET" push "$CACHE/$FILE" /data/local/tmp/minirootfs.tar.gz >>"$LOG_FILE"
   rsh "mkdir -p $ROOT && tar xzf /data/local/tmp/minirootfs.tar.gz -C $ROOT && rm /data/local/tmp/minirootfs.tar.gz"
-  rsh "sed -i 's#https\?://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#' $ROOT/etc/apk/repositories"
   echo "   unpacked $FILE"
 fi
+# apk from the mainland mirror: dl-cdn leaves through the router's US tunnel at a few KB/s. The rewrite runs
+# with the chroot's busybox sed, since Android's toybox sed has no \? and silently changes nothing.
+rsh "$CHROOT sed -i 's#https\?://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#' /etc/apk/repositories"
+rsh grep -q mirrors.aliyun.com "$ROOT/etc/apk/repositories" || die "the chroot's apk repositories do not point at mirrors.aliyun.com"
 
 step "2 docker storage ($IMG_SIZE sparse ext4 loop image)"
 if rsh test -f "$IMG"; then echo "   present (never re-created)"; else
