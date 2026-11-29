@@ -26,6 +26,8 @@ CHROOT="chroot $ROOT /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/ro
 
 step "0 root"
 [ "$(rsh id -u | tr -d '\r')" = 0 ] || die "adbd is not root: turn on Rooted debugging, then: adb -s $ADB_TARGET root"
+# adb root's umask is 0: without this the node's directory is world-writable next to root-run files
+rsh "mkdir -p $NODE_DIR && chmod 700 $NODE_DIR"
 
 step "1 alpine rootfs"
 if rsh test -x "$ROOT/bin/busybox"; then echo "   present"; else

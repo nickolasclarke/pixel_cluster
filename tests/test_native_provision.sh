@@ -55,3 +55,4 @@ assert_eq "yes" "$(echo "$calls" | grep 'apk add' | grep -q 'iptables-legacy' &&
 assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/iptables-legacy /data/docker-node/root/usr/local/sbin/iptables' && echo yes)" "native-provision makes legacy iptables the chroot's default for Docker"
 assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/ip6tables-legacy-restore /data/docker-node/root/usr/local/sbin/ip6tables-restore' && echo yes)" "native-provision covers ip6tables and the save/restore tools too"
 assert_eq "False" "$(python3 -I -c 'import json; print(json.load(open("native/daemon.json"))["features"]["containerd-snapshotter"])')" "native daemon.json turns off the containerd image store, as on the guests"
+assert_eq "yes" "$(np_full_run | grep -qE 'chmod 700 /data/docker-node($| &&)' && echo yes)" "native-provision makes /data/docker-node private (adb root's umask is 0)"
