@@ -21,11 +21,13 @@ STUB
   printf '#!/bin/sh\necho "ping $*" >> "%s/calls"\nexit 1\n' "$d" > "$d/bin/ping"
   chmod +x "$d/bin/"*; : > "$d/calls"; : > "$d/mounts"
   if [ "$1" = yes ]; then for m in var/lib/docker proc sys dev dev/pts; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
-  if [ "$1" = yes ]; then echo "x $d/root x rw 0 0" >> "$d/mounts"; for m in sys run/xtables.lock; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
-  mkdir -p "$d/cg"; ROOT="$d/root" IMG="$d/docker.ext4" PROC_MOUNTS="$d/mounts" CGROUP_ROOT="$d/cg" KEEPALIVE_INTERVAL=0.05 IP=ip PATH="$d/bin:$PATH" \
+  if [ "$1" = yes ]; then echo "x $d/root x rw 0 0" >> "$d/mounts"; for m in sys run run/xtables.lock; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
+  printf '#!/bin/sh\necho "busybox $*" >> "%s/calls"\n' "$d" > "$d/bin/bb"; chmod +x "$d/bin/bb"
+  mkdir -p "$d/cg"; ROOT="$d/root" IMG="$d/docker.ext4" PROC_MOUNTS="$d/mounts" CGROUP_ROOT="$d/cg" BB=bb KEEPALIVE_INTERVAL=0.05 IP=ip PATH="$d/bin:$PATH" \
     timeout 1 sh native/docker-node "$3" >/dev/null 2>&1; echo "rc=$?" >> "$d/calls"
   sed "s#$d/root#R#g; s#$d#D#g" "$d/calls"; echo "--resolv"; cat "$d/root/etc/resolv.conf" 2>/dev/null
-  echo "--subtree"; cat "$d/cg/cgroup.subtree_control" 2>/dev/null; rm -rf "$d"
+  echo "--subtree"; cat "$d/cg/cgroup.subtree_control" 2>/dev/null
+  echo "--own-cgroup"; cat "$d/cg/docker-node/cgroup.procs" 2>/dev/null; rm -rf "$d"
 }
 out=$(dn_run no no up)
 assert_eq "yes" "$(echo "$out" | grep -q '^mount -o loop -t ext4 D/docker.ext4 R/var/lib/docker' && echo yes)" "docker-node up mounts the loop image on a fresh boot"
@@ -45,7 +47,7 @@ out=$(dn_run no no up)
 assert_eq "mount --bind R R" "$(echo "$out" | grep '^mount' | head -1)" "docker-node binds the chroot onto itself before any other mount (runc needs / to be a mount point)"
 assert_eq "yes" "$(echo "$out" | grep -q '^mount --rbind /sys R/sys' && echo yes)" "docker-node binds /sys recursively (netd's pinned bpf programs, cgroup v2)"
 assert_eq "yes" "$(echo "$out" | grep -q '^mount --bind /system/etc/xtables.lock R/run/xtables.lock' && echo yes)" "docker-node shares Android's xtables lock with the chroot's iptables"
-assert_eq "+pids" "$(echo "$out" | sed -n '/^--subtree/,$p' | sed -n 2p)" "docker-node enables the pids controller for Docker's cgroups"
+assert_eq "+pids" "$(echo "$out" | sed -n '/^--subtree/,/^--own-cgroup/p' | sed -n 2p)" "docker-node enables the pids controller for Docker's cgroups"
 assert_eq "yes" "$(echo "$out" | grep '^chroot R ' | grep -q 'DOCKER_RAMDISK=true dockerd' && echo yes)" "docker-node starts dockerd without pivot_root (DOCKER_RAMDISK)"
 assert_eq "ip rule add pref 21000 iif docker0 lookup tun1
 ip rule add pref 21001 iif docker_gwbridge lookup tun1
@@ -76,3 +78,9 @@ out=$(NO_GW=1 dn_run no no up)
 assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*dockerd' && echo yes)" "docker-node up still starts Docker when Wi-Fi has no gateway yet"
 assert_eq "nameserver 192.168.15.1" "$(dn_run no no keepalive | sed -n '/^--resolv/,/^--subtree/p' | sed -n 2p)" "docker-node keepalive refreshes the chroot's DNS (the phone may move to another Wi-Fi)"
 assert_eq "" "$(PIDOF_BROKEN=1 dn_run yes yes up | grep -E 'dockerd|sshd')" "docker-node finds running daemons by process name (pidof misses OpenSSH's retitled listener)"
+out=$(dn_run no no up)
+assert_eq "yes" "$(echo "$out" | grep -q '^mount -t tmpfs -o mode=755,nosuid,nodev tmpfs R/run' && echo yes)" "docker-node puts the chroot's /run on tmpfs (no stale pid files after a crash)"
+assert_eq "yes" "$(echo "$out" | grep -A1 '^mount --bind R R$' | grep -q '^busybox mount --make-slave R$' && echo yes)" "docker-node makes the chroot's self-bind a slave (its submounts must not spread into /data)"
+assert_eq "yes" "$(echo "$out" | grep -A1 '^mount -o bind /dev R/dev$' | grep -q '^busybox mount --make-slave R/dev$' && echo yes)" "docker-node makes the chroot's /dev a slave (its devpts must not land on Android's /dev/pts)"
+assert_eq "yes" "$(echo "$out" | grep -A1 '^mount --rbind /sys R/sys$' | grep -q '^busybox mount --make-rslave R/sys$' && echo yes)" "docker-node makes the chroot's /sys a recursive slave"
+assert_eq "yes" "$(echo "$out" | sed -n '/^--own-cgroup/,$p' | sed -n 2p | grep -qE '^[0-9]+$' && echo yes)" "docker-node up moves itself into its own cgroup (an adbd restart kills adbd's cgroup)"

@@ -10,13 +10,15 @@
 #              the VPN is up), refreshes the chroot's DNS (Wi-Fi may change), and pings the Dokploy box through
 #              the VPN, since the box reaches the phone only over a direct path that the phone keeps open
 # What each step is for, and how it was found: docs/runbook.md, "Native Docker on the 8T".
-# Env (tests): ROOT, IMG, PROC_MOUNTS, CGROUP_ROOT, KEEPALIVE_INTERVAL, IP (Android's iproute2, not Magisk's busybox ip)
+# Env (tests): ROOT, IMG, PROC_MOUNTS, CGROUP_ROOT, KEEPALIVE_INTERVAL, IP (Android's iproute2, not Magisk's busybox
+# ip), BB (Magisk's static busybox: Android's toybox mount cannot change mount propagation)
 ROOT=${ROOT:-/data/docker-node/root}
 IMG=${IMG:-/data/docker-node/docker.ext4}
 PROC_MOUNTS=${PROC_MOUNTS:-/proc/mounts}
 CGROUP_ROOT=${CGROUP_ROOT:-/sys/fs/cgroup}
 KEEPALIVE_INTERVAL=${KEEPALIVE_INTERVAL:-20}
 IP=${IP:-/system/bin/ip}
+BB=${BB:-/data/adb/magisk/busybox}
 BOX=100.64.0.7
 in_chroot() { chroot "$ROOT" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$@"; }
 mounted() { grep -q " $1 " "$PROC_MOUNTS"; }
@@ -24,7 +26,9 @@ mounted() { grep -q " $1 " "$PROC_MOUNTS"; }
 do_mount() { # any failed mount fails the whole step: Docker must never write into the chroot on /data
   mkdir -p "$ROOT/var/lib/docker" "$ROOT/dev/pts" "$ROOT/run"
   # runc makes / a slave mount, which needs / to be a mount point: bind the chroot onto itself first
-  mounted "$ROOT" || mount --bind "$ROOT" "$ROOT" || return 1
+  # Android's mounts are shared, so every mount under a plain bind would spread back into Android (a devpts on
+  # Android's own /dev/pts, duplicates under /data): each bind is made a slave as soon as it exists
+  if ! mounted "$ROOT"; then mount --bind "$ROOT" "$ROOT" && $BB mount --make-slave "$ROOT" || return 1; fi
   if ! mounted "$ROOT/var/lib/docker"; then
     # A file under /data is system_data_root_file, which SELinux lets no loop device read; vold_data_file
     # (Android's OBB/ASEC loop images) it may. Re-applied every boot in case Android relabels /data.
@@ -34,9 +38,12 @@ do_mount() { # any failed mount fails the whole step: Docker must never write in
   mounted "$ROOT/proc" || mount -t proc proc "$ROOT/proc" || return 1
   # recursive: netd's iptables rules pin bpf programs under /sys/fs/bpf, and the kernel re-resolves those paths
   # in the caller's root on every table rewrite; Android's cgroup v2 (/sys/fs/cgroup) comes along for Docker
-  mounted "$ROOT/sys" || mount --rbind /sys "$ROOT/sys" || return 1
-  mounted "$ROOT/dev" || mount -o bind /dev "$ROOT/dev" || return 1
+  if ! mounted "$ROOT/sys"; then mount --rbind /sys "$ROOT/sys" && $BB mount --make-rslave "$ROOT/sys" || return 1; fi
+  if ! mounted "$ROOT/dev"; then mount -o bind /dev "$ROOT/dev" && $BB mount --make-slave "$ROOT/dev" || return 1; fi
   mounted "$ROOT/dev/pts" || mount -t devpts devpts "$ROOT/dev/pts" || return 1
+  # /run on tmpfs: dockerd and containerd refuse to start over a pid file whose pid is alive, and after a crash a
+  # stale pid on /data can name any Android process
+  mounted "$ROOT/run" || mount -t tmpfs -o mode=755,nosuid,nodev tmpfs "$ROOT/run" || return 1
   # Alpine's iptables locks /run/xtables.lock: make that netd's lock, so whole-table rewrites never interleave
   [ -e "$ROOT/run/xtables.lock" ] || : > "$ROOT/run/xtables.lock"
   mounted "$ROOT/run/xtables.lock" || mount --bind /system/etc/xtables.lock "$ROOT/run/xtables.lock" || return 1
@@ -76,6 +83,9 @@ do_up() {
   until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
   stop cameraserver; stop vendor.camera-provider-2-4
   do_mount || exit 1
+  # its own cgroup: run over adb, this shell and every daemon it starts sit in adbd's cgroup, which init kills
+  # whole whenever adbd restarts (adb root/unroot, tcpip, toggling debugging)
+  mkdir -p "$CGROUP_ROOT/docker-node" && echo $$ > "$CGROUP_ROOT/docker-node/cgroup.procs"
   # cgroup v2 is Android's own tree: memory is enabled, pids must be (cpu, cpuset and io stay on Android's v1)
   grep -qw pids "$CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null || echo +pids > "$CGROUP_ROOT/cgroup.subtree_control"
   do_rules
