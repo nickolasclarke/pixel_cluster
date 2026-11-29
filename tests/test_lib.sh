@@ -80,3 +80,16 @@ assert_eq "0" "$(dokploy_server_ready '{"traefik":{"version":"3.6.25","enabled":
 assert_eq "1" "$(dokploy_server_ready '{"traefik":{"version":"0.0.0","enabled":false},"isMainDirectoryInstalled":true}'; echo $?)" "server not ready without traefik"
 assert_eq "1" "$(dokploy_server_ready '{"traefik":{"version":"3.6.25","enabled":true},"isMainDirectoryInstalled":false}'; echo $?)" "server not ready without main directory"
 assert_eq "1" "$(dokploy_server_ready ''; echo $?)" "server not ready on empty validate output"
+
+# --- native Docker: kernel-build helpers ---
+cm_run() { # <fragment text> <.config text> → config_missing output
+  local d; d=$(mktemp -d); printf '%s\n' "$1" > "$d/frag"; printf '%s\n' "$2" > "$d/config"
+  config_missing "$d/frag" "$d/config"; rm -rf "$d"
+}
+assert_eq "" "$(cm_run 'CONFIG_VXLAN=y' 'CONFIG_VXLAN=y')" "config_missing is empty when the option is built in"
+assert_eq "CONFIG_VXLAN" "$(cm_run 'CONFIG_VXLAN=y' '# CONFIG_VXLAN is not set')" "config_missing lists an option Kconfig turned off"
+assert_eq "CONFIG_IP_VS" "$(cm_run 'CONFIG_IP_VS=y' 'CONFIG_TUN=y')" "config_missing lists an option missing from .config"
+assert_eq "" "$(cm_run $'# note\n\nCONFIG_TUN=y' 'CONFIG_TUN=y')" "config_missing ignores comments and blank lines in the fragment"
+KVER="Linux version 4.19.325-cip136-st20-perf-g078365e5318d (root@3530884dd66f) (Android clang version 22.0.2) #1 SMP PREEMPT"
+assert_eq "yes" "$(kernel_matches_base "$KVER" 078365e5318de0a30a41f9707070b610bcd20f13)" "kernel_matches_base accepts the base image's commit"
+assert_eq "no" "$(kernel_matches_base "$KVER" 9a15643e7397578ccbc356a20e9cc25c02e114f6)" "kernel_matches_base refuses a different commit"

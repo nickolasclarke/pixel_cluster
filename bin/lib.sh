@@ -237,3 +237,17 @@ containers_missing() { # <names-before-file> <names-after-file> → names in bef
   local key='s/\.([0-9]+)\.[a-z0-9]{25}$/.\1/'
   comm -23 <(sed -E "$key" "$1" | sort -u) <(sed -E "$key" "$2" | sort -u)
 }
+
+# --- native Docker: kernel-build helpers ---
+config_missing() { # <fragment-file> <dotconfig-file> → CONFIG_* names the fragment sets =y that are not =y
+  # in the built .config, one per line in fragment order. Kconfig silently drops an option whose
+  # dependencies are unmet, so this is how a build learns that a requested option did not land.
+  local opt
+  sed -n 's/^\(CONFIG_[A-Za-z0-9_]*\)=y$/\1/p' "$1" | while read -r opt; do
+    grep -qx "$opt=y" "$2" || echo "$opt"
+  done
+}
+kernel_matches_base() { # <kernel-version-string> <source-sha> → yes|no: the base boot.img's kernel was built
+  # from this commit (LineageOS appends -g<first 12 of the sha> to the version)
+  case "$1" in *"-g${2:0:12}"*) echo yes ;; *) echo no ;; esac
+}
