@@ -14,7 +14,7 @@ echo "\$*" >> "$d/calls"
 case "\$*" in
   *get-state*) echo device ;;
   *"shell id -u"*) echo 0 ;;
-  *"chmod 700 /data/docker-node"*) exit 0 ;;
+  *"chmod 700 /data/docker-node"*|*"setprop persist.adb.tcp.port"*) exit 0 ;;
   *"test -x /data/docker-node/root/bin/busybox"*) exit 0 ;;
   *"sed -i"*) exit 0 ;;
   *"grep -q mirrors.aliyun.com"*) [ "${2:-yes}" = yes ] ;;
@@ -42,7 +42,7 @@ np_full_run() { # -> the stub adb call log
 echo "\$*" >> "$d/calls"
 case "\$*" in
   *"shell id -u"*) echo 0 ;;
-  *"chmod 700 /data/docker-node"*) exit 0 ;;
+  *"chmod 700 /data/docker-node"*|*"setprop persist.adb.tcp.port"*) exit 0 ;;
   *"docker-node.sh up"*) exit 1 ;;
   *) exit 0 ;;
 esac
@@ -58,3 +58,4 @@ assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/iptables-legacy /da
 assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/ip6tables-legacy-restore /data/docker-node/root/usr/local/sbin/ip6tables-restore' && echo yes)" "native-provision covers ip6tables and the save/restore tools too"
 assert_eq "False" "$(python3 -I -c 'import json; print(json.load(open("native/daemon.json"))["features"]["containerd-snapshotter"])')" "native daemon.json turns off the containerd image store, as on the guests"
 assert_eq "yes" "$(np_full_run | grep -qE 'chmod 700 /data/docker-node($| &&)' && echo yes)" "native-provision makes /data/docker-node private (adb root's umask is 0)"
+assert_eq "yes" "$(np_full_run | grep -q 'setprop persist.adb.tcp.port 5555' && echo yes)" "native-provision keeps network adb on 5555 across reboots (persist.adb.tcp.port)"

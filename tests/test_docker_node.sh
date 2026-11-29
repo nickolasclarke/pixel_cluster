@@ -30,7 +30,7 @@ out=$(dn_run no no up)
 assert_eq "yes" "$(echo "$out" | grep -q '^mount -o loop -t ext4 D/docker.ext4 R/var/lib/docker' && echo yes)" "docker-node up mounts the loop image on a fresh boot"
 assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*dockerd' && echo yes)" "docker-node up starts dockerd in the chroot on a fresh boot"
 assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*sshd' && echo yes)" "docker-node up starts sshd in the chroot on a fresh boot"
-assert_eq "setprop service.adb.tcp.port 5555" "$(echo "$out" | grep '^setprop')" "docker-node up turns on network adb at boot"
+assert_eq "" "$(echo "$out" | grep -E '^(setprop|stop adbd|start adbd)')" "docker-node never restarts adbd (native-provision runs it over adb)"
 assert_eq $'stop cameraserver\nstop vendor.camera-provider-2-4' "$(echo "$out" | grep '^stop' | grep camera)" "docker-node up stops the camera services"
 assert_eq "nameserver 192.168.15.1" "$(echo "$out" | sed -n '/^--resolv/,/^--subtree/p' | sed -n 2p)" "docker-node mount points the chroot's DNS at the Wi-Fi gateway"
 out=$(dn_run yes yes up)

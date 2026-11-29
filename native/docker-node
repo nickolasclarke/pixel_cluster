@@ -3,7 +3,7 @@
 # Magisk runs it late in boot as root; bin/native-provision runs it over adb root.
 #   mount      mounts Docker's ext4 loop image and proc, sys, dev and devpts into the Alpine chroot, and points
 #              the chroot's DNS at the Wi-Fi gateway (the router: mainland resolvers poison foreign names)
-#   up         mount, then: network adb on 5555 (survives reboots, issue #1), camera services stopped (no
+#   up         mount, then: camera services stopped (no
 #              camera on a node), the pids cgroup controller, Docker's routing rules, dockerd and sshd started
 #              in the chroot, keepalive started; each only if not already done, so a re-run changes nothing
 #   keepalive  every KEEPALIVE_INTERVAL s: re-asserts the routing rules (the Tailscale table only exists once
@@ -69,10 +69,6 @@ do_rules() { # Android routes by policy and has no rule for forwarded traffic: D
 
 do_up() {
   until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
-  if [ "$(getprop service.adb.tcp.port)" != 5555 ]; then
-    # only at boot: over adb tcpip the port is already 5555, and restarting adbd would cut this very session
-    setprop service.adb.tcp.port 5555; stop adbd; start adbd
-  fi
   stop cameraserver; stop vendor.camera-provider-2-4
   do_mount || exit 1
   # cgroup v2 is Android's own tree: memory is enabled, pids must be (cpu, cpuset and io stay on Android's v1)
