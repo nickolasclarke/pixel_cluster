@@ -758,3 +758,19 @@ Node `oneplus-8t-podroid` (100.64.0.6), Android node `oneplus-8t` (100.64.0.8), 
   AC (battery at 80% of design capacity).
 - The phone's boot, dtbo and vbmeta images (slot b, the 20261106 build) are backed up in
   `~/kernel-work/backup-8t/`.
+- **Spike 0 for native Docker (2026-11-29): Dokploy reaches a chroot through the Android node.**
+  - Setup: an Alpine 3.24.4 chroot under `adb root` on the stock kernel, sshd on 2222 (key only), and a
+    temporary Dokploy record pointing at the Android node `oneplus-8t` (100.64.0.8:2222).
+  - `server.validate` every 5 min:
+    - keepalive on (chroot pings 100.64.0.7 every 20 s): 7/7 answered (HTTP 200)
+    - keepalive stopped: first call still answered on the warm path, then 3/3 failed with HTTP 400
+    - keepalive restarted: answering again within 75 s
+  - Root's traffic (uid 0) does route into the Tailscale VPN (`ip route get 100.64.0.7 uid 0` → `tun1`).
+    A single cold ping gets no reply (the box answers via the phone's home relay cn); repeated pings form
+    the direct path.
+  - Decision: the design's main path (no tailscaled in the chroot), with the keepalive required.
+    `native/docker-node keepalive` does this.
+- **Android cgroups (stock kernel, read-only):** cgroup2 at `/sys/fs/cgroup` holds memory (the root offers
+  only `memory`; freezer through `cgroup.freeze`). cpu, cpuset (`noprefix`), blkio and schedtune stay on v1
+  under `/dev`. `CGROUP_BPF=y`. Docker in cgroup v2 mode on Android's tree is the first thing to try on
+  the Docker kernel.
