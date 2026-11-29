@@ -68,3 +68,13 @@ com.android.stk
 # Added 2026-11-06: no account, so Play services only idles; the keyboard is never needed (adb injects text)
 com.google.android.gms
 com.google.android.inputmethod.latin
+# Added 2026-11-29 for the LineageOS OnePlus 8T (Nick: camera, Seedvault backup, NFC and the ad/personalization
+# modules can go; keep the keyboard). The camera HAL itself is a vendor init service, not a package.
+com.stevesoltys.seedvault
+org.calyxos.backup.contacts
+org.lineageos.aperture
+com.android.cameraextensions
+com.android.nfc
+com.android.adservices.api
+com.android.ondevicepersonalization.services
+com.android.federatedcompute.services
