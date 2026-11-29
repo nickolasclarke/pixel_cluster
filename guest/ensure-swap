@@ -1,0 +1,19 @@
+#!/bin/sh
+# ensure-swap [size-MB] — a swap file on the guest's persistent ext4 disk, so a container's memory spike
+# slows the guest down instead of getting OOM-killed. Podroid's bootstrap already puts zram swap at
+# priority 100 inside guest RAM; this file sits below it (priority 10) and is real overflow beyond RAM.
+# Idempotent: creates and formats the file once, keeps one fstab line, enables OpenRC's swap service so
+# the file comes back after a VM restart, and turns it on if it is not active.
+SIZE_MB=${1:-4096}
+FILE=${SWAPFILE:-/mnt/persist/swapfile}
+FSTAB=${FSTAB:-/etc/fstab}
+PROC_SWAPS=${PROC_SWAPS:-/proc/swaps}
+PRIO=10
+if [ ! -f "$FILE" ]; then
+  fallocate -l "${SIZE_MB}M" "$FILE" || exit 1
+  chmod 600 "$FILE"
+  mkswap "$FILE" >/dev/null || exit 1
+fi
+grep -q "^$FILE " "$FSTAB" 2>/dev/null || echo "$FILE none swap sw,pri=$PRIO 0 0" >> "$FSTAB"
+rc-update -q add swap boot
+grep -q "^$FILE " "$PROC_SWAPS" 2>/dev/null || swapon -p "$PRIO" "$FILE"

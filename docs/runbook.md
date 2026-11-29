@@ -699,3 +699,62 @@ Second run, with those fixes: `~/.local/state/pixel_cluster/soak-20261108.tsv`, 
 - **Result:** both phones `vc=34`, AVF backend, kernel 7.1.5 -> 7.3.0, all containers back, Dokploy
   ready, watchdog running and never fired. About 2 min 10 s per phone. The guest answers ssh over adb
   before its tailscaled rejoins, so the script retries `server.validate` for up to 5 min.
+
+## Third phone: OnePlus 8T, an emulated (QEMU) node (2026-11-29)
+
+KB2000 (`kebab`, Snapdragon 865, 12 GB, 256 GB), serial `ff254ff7`. LineageOS 24.0 nightly 20261106
+(Android 17, no Google services), bootloader unlocked, Developer options > Rooted debugging on (`adb root`).
+Node `oneplus-8t-podroid` (100.64.0.6), Android node `oneplus-8t` (100.64.0.8), Dokploy server
+`8mSnrG8CWIsLULZ_PjCyn`. Learned:
+
+- **No pKVM, so Podroid's Auto backend is QEMU (TCG):** CPU instructions are translated in software.
+  Same sysbench in an alpine:3.22 container:
+
+  | | Pixel 7 guest (AVF) | 8T guest (QEMU, 4 vCPU) | 8T native (root chroot, no VM) |
+  |---|---|---|---|
+  | CPU, 1 thread (events/s) | 968 | 218 | 1178 |
+  | CPU, 4 threads | 2622 | 793 | 4208 |
+  | Memory, 1 thread (MiB/s) | 2992 | 82 | 1533 |
+  | Container start | 1.0 s | 5.8 s | n/a |
+
+  It is the slow node, fit for light always-on services. Natively the 8T beats the Pixel 7 guest.
+  Native Docker needs a custom kernel: issue #3.
+- **UML backend tried and rejected.** It boots in 18 s and keeps the same disk, but its kernel has no VXLAN,
+  so `dokploy-traefik` cannot attach to the `dokploy-network` overlay. Numbers are on issue #3.
+- **No USB needed.** Wireless debugging > Pair device with pairing code (`adb pair <ip>:<port> <code>`),
+  then `adb tcpip 5555`. The pairing port closes when the screen turns off.
+- **Node names:** `pins/phones` names the guest. Set `settings put global device_name oneplus-8t` before
+  logging in the Tailscale app, so the Android node gets the name `bin/phone-soak` derives (guest name
+  minus `-podroid`). On LineageOS the login page opens in Jelly; close it with BACK. The rest of the
+  Tailscale flow, Always-on VPN included, is as on the Pixels.
+- **Guest networking under QEMU:** `eth0` is 10.0.2.15 behind SLIRP. The gateway 10.0.2.2 answers ping,
+  so `tailnet-keepalive` works unchanged. The guest's packets leave through the Podroid app's own
+  sockets, not tethering, and the Android Tailscale VPN leaves them alone: only dokploy advertises a
+  route (10.0.1.0/24). Direct paths form to the laptop (via the phone's LAN address) and to the box
+  (netcheck reports `MappingVariesByDestIP: true`).
+- **Sizing: 6 GB, 4 vCPU, 32 GB disk.** Each size was tested with a guest that writes and reads back
+  RAM + 1 GB, then holds for 3 min, with Android memory sampled every 5 s:
+
+  | Guest RAM | QEMU peak RSS | Lowest Android MemAvailable | lmkd |
+  |---|---|---|---|
+  | 4 GB | 4.76 GB | 3.95 GB | cached apps only |
+  | 6 GB | 6.85 GB | 1.98 GB | none |
+  | 8 GB | 8.89 GB | 175 MB | system services, "swap is low" |
+
+  The QEMU process costs guest RAM plus about 0.85 GB, of which 512 MB is the TCG translation cache
+  (`tb-size=512`). Android's own floor is about 2.9 GB. More vCPUs do not help under TCG: 6 and 8 lose
+  single-thread speed and gain no throughput, as Podroid's wizard warns.
+- **Guest swap:** Podroid's bootstrap gives the guest zram (priority 100, inside guest RAM). The
+  provisioner now also adds a 4 GB swap file on the persistent disk at priority 10 (`guest/ensure-swap`).
+  It survives a VM restart.
+- **Debloat on LineageOS** disabled 13 packages, including Seedvault, the camera app, NFC and the
+  ad/personalization modules. Nick's call: keep the keyboard. The camera HAL
+  (`vendor.camera-provider-2-4`) and `cameraserver` are init services, so they were stopped with root
+  `stop`. They come back at boot until a boot hook exists (issue #3).
+- **Updates frozen:** `org.lineageos.updater` is disabled, so the kernel source matched to this build
+  stays valid. Updating is deliberate: re-enable it or sideload, then rebuild the custom kernel.
+- **Charge limit not applied:** the provisioner's `charge_optimization_mode`/`adaptive_charging_enabled`
+  are Pixel settings and do nothing here. No LineageOS shell setting was found, so the 8T sits at 100% on
+  AC (battery at 80% of design capacity).
+- The phone's boot, dtbo and vbmeta images (slot b, the 20261106 build) are backed up in
+  `~/kernel-work/backup-8t/`.
