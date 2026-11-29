@@ -26,7 +26,11 @@ ADB_TARGET=$SERIAL; SERIAL=$(adb_real_serial "$ADB_TARGET"); [ -n "$SERIAL" ] ||
 HS_USER_ID=1   # headscale user "nick"
 HS_URL="https://hs.nclar.ke"; HS_KEYFILE="$HOME/.config/pixel_cluster/headscale-api-key"; HS_CMD="$HOME/repos/headscale-cn/commands/hs"
 MODEL=$(adb -s "$ADB_TARGET" shell getprop ro.product.model | tr -d '\r')
-NAME=$(phone_node_name "$MODEL" "$SERIAL" pins/phones)
+PHONES=${PHONES_FILE:-pins/phones}
+NAME=$(phone_node_name "$MODEL" "$SERIAL" "$PHONES")
+# a native phone runs Docker in a chroot (bin/native-provision): this script would restart adbd, start its
+# stopped Podroid VM and repoint the native Dokploy record at the guest
+[ "$(phone_kind "$SERIAL" "$PHONES")" != native ] || die "$NAME is a native node: use bin/native-provision $ADB_TARGET"
 step() { echo "== $*"; log "$*"; }
 
 # 1. APKs ----------------------------------------------------------------------------------
@@ -207,7 +211,7 @@ else
   printf '%s' "$KEY" | gsh "umask 077; cat > /tmp/.authkey; tailscale up --login-server $HS_URL --authkey file:/tmp/.authkey --hostname $NAME --accept-dns=false; rc=\$?; rm -f /tmp/.authkey; exit \$rc" >>"$LOG_FILE" 2>&1 || die "tailscale up failed in the guest (see $LOG_FILE)"
   echo "   joined"
 fi
-grep -q "^$SERIAL " pins/phones 2>/dev/null || echo "$SERIAL $NAME podroid" >> pins/phones
+grep -q "^$SERIAL " "$PHONES" 2>/dev/null || echo "$SERIAL $NAME podroid" >> "$PHONES"
 TS_JSON=$(mktemp); trap 'rm -f "$ASKPASS" "$TS_JSON"; adb -s "$ADB_TARGET" forward --remove "tcp:$LOCAL_PORT" >/dev/null 2>&1' EXIT
 IP=""
 for _ in $(seq 1 24); do tailscale status --json > "$TS_JSON" 2>/dev/null; IP=$(node_ip_by_hostname "$TS_JSON" "$NAME" 2>/dev/null) && break; sleep 5; done
