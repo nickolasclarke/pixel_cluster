@@ -6,7 +6,8 @@ dn_run() { # <mounted: yes|no> <running: yes|no> <subcommand> → the stub call 
   for c in chroot chcon setprop stop start setsid; do printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "$c" "$d" > "$d/bin/$c"; done
   printf '#!/bin/sh\ncase "$1" in sys.boot_completed) echo 1 ;; service.adb.tcp.port) echo "" ;; esac\n' > "$d/bin/getprop"
   printf '#!/bin/sh\necho "mount $*" >> "%s/calls"\n[ "${MOUNT_FAILS:-0}" = 0 ]\n' "$d" > "$d/bin/mount"
-  printf '#!/bin/sh\n[ "%s" = yes ]\n' "$2" > "$d/bin/pidof"; cp "$d/bin/pidof" "$d/bin/pgrep"
+  printf '#!/bin/sh\n[ "%s" = yes ]\n' "$2" > "$d/bin/pgrep"
+  printf '#!/bin/sh\n[ "%s" = yes ] && [ "${PIDOF_BROKEN:-0}" = 0 ]\n' "$2" > "$d/bin/pidof"
   cat > "$d/bin/ip" <<STUB
 #!/bin/sh
 echo "ip \$*" >> "$d/calls"
@@ -74,3 +75,4 @@ assert_eq "0" "$(up_returns)" "docker-node up returns while its keepalive keeps 
 out=$(NO_GW=1 dn_run no no up)
 assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*dockerd' && echo yes)" "docker-node up still starts Docker when Wi-Fi has no gateway yet"
 assert_eq "nameserver 192.168.15.1" "$(dn_run no no keepalive | sed -n '/^--resolv/,/^--subtree/p' | sed -n 2p)" "docker-node keepalive refreshes the chroot's DNS (the phone may move to another Wi-Fi)"
+assert_eq "" "$(PIDOF_BROKEN=1 dn_run yes yes up | grep -E 'dockerd|sshd')" "docker-node finds running daemons by process name (pidof misses OpenSSH's retitled listener)"

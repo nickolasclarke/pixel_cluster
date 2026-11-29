@@ -59,3 +59,4 @@ assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/ip6tables-legacy-re
 assert_eq "False" "$(python3 -I -c 'import json; print(json.load(open("native/daemon.json"))["features"]["containerd-snapshotter"])')" "native daemon.json turns off the containerd image store, as on the guests"
 assert_eq "yes" "$(np_full_run | grep -qE 'chmod 700 /data/docker-node($| &&)' && echo yes)" "native-provision makes /data/docker-node private (adb root's umask is 0)"
 assert_eq "yes" "$(np_full_run | grep -q 'setprop persist.adb.tcp.port 5555' && echo yes)" "native-provision keeps network adb on 5555 across reboots (persist.adb.tcp.port)"
+assert_eq "yes" "$(np_full_run | grep -q "sed -i 's#^root:x:0:0:root:/root:/bin/sh#root:x:0:0:root:/root:/bin/bash#' /etc/passwd" && echo yes)" "native-provision gives root bash as its login shell (Dokploy's setup runs through it)"

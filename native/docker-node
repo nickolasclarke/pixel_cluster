@@ -80,8 +80,9 @@ do_up() {
   grep -qw pids "$CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null || echo +pids > "$CGROUP_ROOT/cgroup.subtree_control"
   do_rules
   # DOCKER_RAMDISK: runc cannot pivot_root from inside a chroot (EINVAL) and switches containers with chroot
-  pidof dockerd >/dev/null || in_chroot sh -c 'DOCKER_RAMDISK=true dockerd >/var/log/dockerd.log 2>&1 &'
-  pidof sshd >/dev/null || in_chroot /usr/sbin/sshd
+  # by process name: OpenSSH retitles its listener ("sshd [listener] …"), which pidof does not match
+  pgrep -x dockerd >/dev/null || in_chroot sh -c 'DOCKER_RAMDISK=true dockerd >/var/log/dockerd.log 2>&1 &'
+  pgrep -x sshd >/dev/null || in_chroot /usr/sbin/sshd
   # a plain background command, not `pgrep || setsid … &`: mksh runs a background list in a subshell that
   # keeps the caller's output open while it waits, which hangs native-provision's `adb shell … up`
   if ! pgrep -f 'docker-node.* keepalive' >/dev/null; then

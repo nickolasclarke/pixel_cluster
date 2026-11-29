@@ -77,6 +77,8 @@ adb -s "$ADB_TARGET" push "$KEYS" "$ROOT/root/.ssh/authorized_keys" >>"$LOG_FILE
 rsh "chmod 600 $ROOT/root/.ssh/authorized_keys"
 rsh "mkdir -p $ROOT/etc/ssh/sshd_config.d && printf 'Port $GUEST_SSH_PORT\nPermitRootLogin prohibit-password\nPasswordAuthentication no\n' > $ROOT/etc/ssh/sshd_config.d/dokploy.conf"
 rsh "$CHROOT ssh-keygen -A" >>"$LOG_FILE" 2>&1
+# Dokploy runs its setup script through root's login shell and the script is bash; Alpine's default is ash
+rsh "$CHROOT sed -i 's#^root:x:0:0:root:/root:/bin/sh#root:x:0:0:root:/root:/bin/bash#' /etc/passwd"
 
 step "6 services"
 rsh "$HOOK up" || die "docker-node up failed"
