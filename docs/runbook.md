@@ -820,3 +820,40 @@ Verified with all of the above, before Magisk:
   reboots). That fills `/data/adb/magisk/`.
 - **Root:** boot scripts in `/data/adb/service.d/` run at late_start as uid 0 in `u:r:magisk:s0`. For a
   root shell, use `adb root` (LineageOS userdebug); no su grant is needed.
+
+### Native node live (2026-11-29)
+
+- `bin/native-provision ff254ff7` creates Dokploy server `oneplus-8t-native` (`ijvDpCYS0lcCN9Ct_DBUK`) at
+  the Android node 100.64.0.8:2222 and runs Dokploy's setup. A second run takes 10 s and changes nothing.
+  The on-device runs found four bugs, each fixed test-first:
+  - mount returned failure while Wi-Fi had no gateway yet, so Docker never started;
+  - `pgrep || setsid … &` kept adb's output open under mksh;
+  - Dokploy's setup is bash, run through root's login shell (ash in Alpine), so it exited 1 at once;
+  - `pidof` misses OpenSSH's retitled listener.
+- Smoke test: Dokploy's API deployed `nginx:alpine` (app `native-smoke`, swarm ingress 30000 → 80). It
+  answered 200 at `http://100.64.0.8:30000/` and on the LAN address.
+- Unattended `adb reboot`, back with no hands:
+
+  | Check | Back after |
+  |---|---|
+  | adb over the tailnet | 65 s |
+  | SSH and `dokploy-traefik` | 76 s |
+  | Smoke test | 76 s |
+  | Dokploy validate | 83 s |
+
+  Network adb comes back from `persist.adb.tcp.port=5555`, which closes issue #1 on rooted phones.
+- The Podroid VM on the 8T is stopped and its "Start VM on boot" is off. The app and its Dokploy record
+  `oneplus-8t-podroid` stay until the 7-day soak passes (plan Task 10). `pins/phones` now lists the 8T as
+  `oneplus-8t-native native`.
+
+### Updating LineageOS on a native node (deliberate; the updater stays disabled)
+
+1. Pick a LineageOS build. Its `build-manifest.xml` on download.lineageos.org names the
+   `android_kernel_oneplus_sm8250` commit: check that commit out (the TUNA mirror is fastest from here).
+2. Run `bin/kernel-build --fragment kernel/docker.config <src> <that build's boot.img> <out>`. It refuses a
+   base image from another commit, and any fragment option Kconfig drops.
+3. `fastboot boot <out>/boot.img`, then check Wi-Fi, Bluetooth, adb and `/proc/config.gz`.
+4. Patch the image with Magisk's `boot_patch.sh` on the phone (see above), `fastboot boot` the result, then
+   flash it to the active slot.
+5. Install the matching LineageOS build in the same sitting: sideload it, or re-enable the updater for
+   one update and disable it again. Then reflash the boot image from step 4, since the update overwrote it.
