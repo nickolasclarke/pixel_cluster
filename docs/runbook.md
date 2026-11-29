@@ -774,3 +774,29 @@ Node `oneplus-8t-podroid` (100.64.0.6), Android node `oneplus-8t` (100.64.0.8), 
   only `memory`; freezer through `cgroup.freeze`). cpu, cpuset (`noprefix`), blkio and schedtune stay on v1
   under `/dev`. `CGROUP_BPF=y`. Docker in cgroup v2 mode on Android's tree is the first thing to try on
   the Docker kernel.
+
+## Native Docker on the 8T (2026-11-29, issue #3)
+
+Docker 29.9.3 in an Alpine 3.24 chroot (`/data/docker-node/root`) on the custom kernel
+(`kernel/docker.config`). Found by experiment under `adb root` on the fastboot-booted Docker kernel, then
+encoded in `native/docker-node` and `bin/native-provision`. Each step and the error that called for it:
+
+| Step | Error without it |
+|---|---|
+| Docker's ext4 loop image (`/data/docker-node/docker.ext4`) labelled `u:object_r:vold_data_file:s0` | `avc: denied { read } … scontext=u:r:kernel tcontext=…system_data_root_file`; the loop device cannot read a plain /data file. `vold_data_file` is Android's OBB/ASEC loop-image type. |
+| The chroot bound onto itself before any other mount | runc: `mount dst=/, flags=MS_REC\|MS_SLAVE: invalid argument` |
+| `/sys` bound recursively | `iptables -N …: No chain/target/match by that name`. netd's rules use `-m bpf --object-pinned /sys/fs/bpf/netd_shared/…`, and the kernel re-resolves those paths in the caller's root on every table rewrite. Alpine's iptables works in an empty netns, so it was never the binary. |
+| cgroup v2 = Android's `/sys/fs/cgroup`, `+pids` in `cgroup.subtree_control` | Docker runs in v2 mode with memory and pids. cpu, cpuset and io stay on Android's v1 (`/dev/cpuctl`, `/dev/cpuset`), so Docker warns that cpu/cpuset/io limits are unsupported. The cpuset `noprefix` problem never arises. |
+| `DOCKER_RAMDISK=true` for dockerd | runc: `pivot_root .: invalid argument` (pivot_root refuses a chrooted caller). Containers switch root with chroot instead: weaker isolation against a hostile container with CAP_SYS_CHROOT. |
+| Alpine's `iptables-legacy`, first on Docker's PATH (`/usr/local/sbin`) | The kernel has no nf_tables. Android's own iptables works but lacks the `ipvs` match, so swarm ingress fails (`-m ipvs --ipvs … SNAT`). |
+| netd's lock `/system/etc/xtables.lock` bound onto the chroot's `/run/xtables.lock` | Legacy iptables rewrites whole tables; without the shared lock, Docker's and netd's rewrites can interleave and drop rules. |
+| `ip rule` 21000/21001 `iif docker0\|docker_gwbridge lookup <VPN table>`, 21002/21003 the same `lookup wlan0`, 21004 `lookup main` | Android routes by policy and has no rule for forwarded traffic. Containers get no route out (`Network is unreachable`), and replies to tailnet clients leave through Wi-Fi. The VPN table is the one holding 100.100.100.100 (`tun1` today); it exists only once Tailscale is up, so the keepalive re-asserts the rules. |
+| Chroot DNS = the Wi-Fi gateway | Mainland resolvers poison foreign names (see the guests). |
+| apk from mirrors.aliyun.com, rewritten with the chroot's busybox sed | Android's toybox sed ignores `\?`, so apk stayed on dl-cdn and crawled at about 10 KB/s through the US tunnel. |
+
+Verified with all of the above, before Magisk:
+- `docker run` works.
+- Bridge and overlay (VXLAN) containers reach the internet.
+- `docker swarm init` works.
+- A swarm service published on 31001 answers on the LAN address and on the tailnet address (100.64.0.8).
+- The phone's own app traffic still routes as before.
