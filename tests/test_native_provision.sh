@@ -14,6 +14,7 @@ echo "\$*" >> "$d/calls"
 case "\$*" in
   *get-state*) echo device ;;
   *"shell id -u"*) echo 0 ;;
+  *"chmod 700 /data/docker-node"*) exit 0 ;;
   *"test -x /data/docker-node/root/bin/busybox"*) exit 0 ;;
   *"sed -i"*) exit 0 ;;
   *"grep -q mirrors.aliyun.com"*) [ "${2:-yes}" = yes ] ;;
@@ -41,6 +42,7 @@ np_full_run() { # -> the stub adb call log
 echo "\$*" >> "$d/calls"
 case "\$*" in
   *"shell id -u"*) echo 0 ;;
+  *"chmod 700 /data/docker-node"*) exit 0 ;;
   *"docker-node.sh up"*) exit 1 ;;
   *) exit 0 ;;
 esac
