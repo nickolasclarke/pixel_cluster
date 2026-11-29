@@ -229,6 +229,19 @@ ts_ping_result() { # <tailscale ping output> → "<ms> direct|derp", or "- timeo
 ping_avg_ms() { # <iputils ping output> → average rtt rounded to ms, or "-" when every packet was lost
   printf '%s\n' "$1" | awk -F/ '/^rtt / { printf "%.0f\n", $5; found = 1 } END { if (!found) print "-" }'
 }
+icmp_ping_result() { # <busybox ping output> → "<ms> icmp", or "- timeout" when no reply came back. A native
+  # node's chroot has no tailscale CLI, so its probe of the box is a plain ping through the Android VPN.
+  printf '%s\n' "$1" | awk '/ bytes from / { for (i = 1; i <= NF; i++) if ($i ~ /^time=/) { sub(/^time=/, "", $i); printf "%.0f icmp\n", $i }
+      found = 1; exit } END { if (!found) print "- timeout" }'
+}
+
+# --- pins/phones node kinds: "<serial> <name> <podroid|native>" ---
+phone_kind() { # <serial> <phones-file> → podroid|native, the third column of the phone's line
+  awk -v s="$1" '$1==s {print $3; exit}' "$2"
+}
+android_node_name() { # <pins name> → the phone's own Tailscale node: the name without -podroid or -native
+  local n=${1%-podroid}; echo "${n%-native}"
+}
 
 # --- podroid-upgrade helpers ---
 containers_missing() { # <names-before-file> <names-after-file> → names in before that are not in after

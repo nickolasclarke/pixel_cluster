@@ -93,3 +93,11 @@ assert_eq "" "$(cm_run $'# note\n\nCONFIG_TUN=y' 'CONFIG_TUN=y')" "config_missin
 KVER="Linux version 4.19.325-cip136-st20-perf-g078365e5318d (root@3530884dd66f) (Android clang version 22.0.2) #1 SMP PREEMPT"
 assert_eq "yes" "$(kernel_matches_base "$KVER" 078365e5318de0a30a41f9707070b610bcd20f13)" "kernel_matches_base accepts the base image's commit"
 assert_eq "no" "$(kernel_matches_base "$KVER" 9a15643e7397578ccbc356a20e9cc25c02e114f6)" "kernel_matches_base refuses a different commit"
+
+# --- native nodes: pins/phones kinds ---
+pf=$(mktemp); printf '28161FDH200LY1 pixel-7-podroid podroid\nff254ff7 oneplus-8t-native native\n' > "$pf"
+assert_eq "native" "$(phone_kind ff254ff7 "$pf")" "phone_kind reads the third column"
+assert_eq "podroid" "$(phone_kind 28161FDH200LY1 "$pf")" "phone_kind reads a podroid line"
+rm -f "$pf"
+assert_eq "pixel-7" "$(android_node_name pixel-7-podroid)" "android_node_name strips -podroid"
+assert_eq "oneplus-8t" "$(android_node_name oneplus-8t-native)" "android_node_name strips -native"

@@ -38,3 +38,38 @@ assert_eq "ready" "$(dv_run 200 '{"isMainDirectoryInstalled":true,"traefik":{"ve
 assert_eq "notready" "$(dv_run 200 '{"isMainDirectoryInstalled":false}')" "dokploy_validate_state: answered but not ready"
 assert_eq "error-500" "$(dv_run 500 '{"message":"ssh timeout"}')" "dokploy_validate_state: API error carries the HTTP code"
 assert_eq "error-000" "$(dv_run 000 '')" "dokploy_validate_state: no answer from the API"
+
+# native nodes: the box probe is a plain ICMP ping from the chroot (no tailscale CLI there)
+assert_eq "214 icmp" "$(icmp_ping_result '64 bytes from 100.64.0.7: seq=0 ttl=64 time=214.330 ms')" "icmp_ping_result: a reply"
+assert_eq "- timeout" "$(icmp_ping_result '1 packets transmitted, 0 packets received, 100% packet loss')" "icmp_ping_result: no reply"
+# phone-soak run against one phone, every external command stubbed; the ssh stub logs its target
+soak_run() { # <pins line> <ssh stub output> -> "<ssh log>" then "--row" and the soak row for that phone
+  local d; d=$(mktemp -d); mkdir "$d/bin"
+  printf '%s\n' "$1" > "$d/phones"; printf '%s\n' "$2" > "$d/ssh.out"
+  python3 -I - tests/fixtures/ts-status.json "$d/ts.json" <<'PYX'
+import json, sys
+s = json.load(open(sys.argv[1]))
+s["Peer"]["native"] = {"HostName": "oneplus-8t", "DNSName": "oneplus-8t.tn.nclar.ke.", "TailscaleIPs": ["100.64.0.8"], "Online": True}
+json.dump(s, open(sys.argv[2], "w"))
+PYX
+  cat > "$d/bin/tailscale" <<STUB
+#!/bin/bash
+case "\$1" in status) cat "$d/ts.json" ;; ping) echo "pong from x (\$5) via 192.168.15.165:41641 in 70ms" ;; esac
+STUB
+  printf '#!/bin/bash\necho "ssh $*" >> %q\ncat %q\n' "$d/ssh.log" "$d/ssh.out" > "$d/bin/ssh"
+  printf '#!/bin/bash\ncase "$*" in devices) printf "List of devices attached\\n100.64.0.8:5555\\tdevice\\n" ;; *shell*) printf "lan=192.168.15.165\\nscreen=Asleep\\nmem=3000\\nwd_restarts=2\\nwd=alive\\n" ;; esac\n' > "$d/bin/adb"
+  printf '#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { echo "{}" > "$2"; shift; }; shift; done\necho 200\n' > "$d/bin/curl"
+  printf '#!/bin/bash\necho "rtt min/avg/max/mdev = 5.0/6.0/7.0/1.0 ms"\n' > "$d/bin/ping"
+  printf '#!/bin/bash\necho "default via 192.168.15.1 dev wlan0"\n' > "$d/bin/ip"
+  chmod +x "$d/bin/"*
+  PHONES_FILE="$d/phones" SOAK_INTERVAL=30 DOKPLOY_TOKEN=x LOG_FILE="$d/log" PATH="$d/bin:$PATH" timeout 8 bin/phone-soak run "$d/soak.tsv" >/dev/null 2>&1
+  cat "$d/ssh.log" 2>/dev/null; echo "--row"; sed -n 2p "$d/soak.tsv"; rm -rf "$d"
+}
+out=$(soak_run 'ff254ff7 oneplus-8t-native native' $'ssh=ok\nuptime=100\ntsd=-\nmem=900\nload=0.5\n64 bytes from 100.64.0.7: seq=0 ttl=64 time=214.330 ms')
+assert_eq "yes" "$(echo "$out" | grep '^ssh ' | grep -q -- '-p 2222 root@100.64.0.8' && echo yes)" "phone-soak probes a native phone over the Android node's IP"
+assert_eq "214	icmp" "$(echo "$out" | sed -n '/^--row/,$p' | tail -1 | cut -f15-16)" "phone-soak records the native box probe as icmp"
+assert_eq "-	-" "$(echo "$out" | sed -n '/^--row/,$p' | tail -1 | cut -f18-19)" "phone-soak writes no watchdog fields for a native phone"
+out=$(soak_run '28161FDH200LY1 pixel-7-podroid podroid' $'ssh=ok\nuptime=100\ntsd=995\nmem=900\nload=0.5\npong from dokploy (100.64.0.7) via 165.22.145.26:41641 in 226ms')
+assert_eq "yes" "$(echo "$out" | grep '^ssh ' | grep -q -- '-p 2222 root@100.64.0.9' && echo yes)" "phone-soak probes a podroid phone over its guest's IP"
+assert_eq "995	900	0.5	226	direct" "$(echo "$out" | sed -n '/^--row/,$p' | tail -1 | cut -f12-16)" "phone-soak records a podroid guest's tailscaled pid and its tailscale ping to the box"
+assert_eq "alive	2" "$(echo "$out" | sed -n '/^--row/,$p' | tail -1 | cut -f18-19)" "phone-soak records the podroid watchdog"
