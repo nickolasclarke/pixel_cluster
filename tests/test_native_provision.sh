@@ -6,8 +6,11 @@ source bin/lib.sh
 assert_eq "alpine-minirootfs-3.24.4-aarch64.tar.gz 4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de" \
   "$(alpine_minirootfs_entry tests/fixtures/alpine-latest-releases.yaml)" "alpine_minirootfs_entry: file and sha256 of the minirootfs"
 assert_fails "alpine_minirootfs_entry: no minirootfs exits 1" alpine_minirootfs_entry /dev/null
-np_run() { # <loop image exists: yes|no> [repositories on the China mirror: yes|no] -> the stub adb call log
-  local d; d=$(mktemp -d); mkdir "$d/bin"
+np_run() { # <loop image: yes|no|error> [repositories on the China mirror: yes|no] -> the stub adb call log, then
+  # "fake: …" lines for every truncate/mke2fs/chmod the guard really ran
+  local d; d=$(mktemp -d); mkdir "$d/bin" "$d/fake"
+  for c in truncate mke2fs chmod; do printf '#!/bin/sh\necho "fake: %s $*" >> "%s/calls"\n' "$c" "$d" > "$d/fake/$c"; done
+  chmod +x "$d/fake/"*; { [ "$1" = yes ] || [ "$1" = error ]; } && : > "$d/docker.ext4"
   cat > "$d/bin/adb" <<STUB
 #!/bin/bash
 echo "\$*" >> "$d/calls"
@@ -18,8 +21,11 @@ case "\$*" in
   *"test -x /data/docker-node/root/bin/busybox"*) exit 0 ;;
   *"sed -i"*) exit 0 ;;
   *"grep -q mirrors.aliyun.com"*) [ "${2:-yes}" = yes ] ;;
-  *"test -f /data/docker-node/docker.ext4"*) [ "$1" = yes ] ;;
-  *truncate*) exit 0 ;;
+  *"/data/docker-node/docker.ext4"*)   # the guard: run the remote snippet here, against a temp image
+    # error: adb's transport fails once (no answer at all), then works again
+    [ "$1" = error ] && [ ! -e "$d/hiccup" ] && { : > "$d/hiccup"; exit 1; }
+    cmd=\$(printf '%s ' "\$@" | sed 's#^-s [^ ]* shell ##; s#/data/docker-node/docker.ext4#$d/docker.ext4#g')
+    PATH="$d/fake:\$PATH" sh -c "\$cmd" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -27,9 +33,11 @@ STUB
   LOG_FILE="$d/log" PATH="$d/bin:$PATH" timeout 10 bin/native-provision 10.9.8.7:5555 >/dev/null 2>&1
   cat "$d/calls"; rm -rf "$d"
 }
-assert_eq "" "$(np_run yes | grep -E 'truncate|mke2fs')" "native-provision never re-creates an existing loop image"
-assert_eq "yes" "$(np_run no | grep -q 'truncate -s 64G /data/docker-node/docker.ext4' && echo yes)" "native-provision creates a missing loop image"
-assert_eq "yes" "$(np_run no | grep 'truncate -s 64G' | grep -q 'chmod 600 /data/docker-node/docker.ext4' && echo yes)" "native-provision makes a new loop image readable by root only"
+assert_eq "" "$(np_run yes | grep '^fake:')" "native-provision never re-creates an existing loop image"
+assert_eq "yes" "$(np_run no | grep -q '^fake: truncate -s 64G' && echo yes)" "native-provision creates a missing loop image"
+out=$(np_run error)
+assert_eq "" "$(echo "$out" | grep -E '^fake:|docker-node.sh')" "native-provision stops, touching nothing, when one adb hiccup hides whether the loop image exists"
+assert_eq "yes" "$(np_run no | grep -q '^fake: chmod 600 ' && echo yes)" "native-provision makes a new loop image readable by root only"
 assert_eq "" "$(np_run no no | grep -E 'docker.ext4')" "native-provision stops when the chroot's packages would come from dl-cdn"
 assert_eq "yes" "$(np_run yes | grep 'sed -i' | grep -q 'chroot /data/docker-node/root' && echo yes)" "native-provision rewrites the repositories with the chroot's own sed"
 # a run that gets as far as step 6: every adb command succeeds except the hook's "up"; curl and the operator key
@@ -44,6 +52,7 @@ case "\$*" in
   *"shell id -u"*) echo 0 ;;
   *"chmod 700 /data/docker-node"*|*"setprop persist.adb.tcp.port"*) exit 0 ;;
   *"docker-node.sh up"*) exit 1 ;;
+  *"/data/docker-node/docker.ext4"*) echo present ;;
   *) exit 0 ;;
 esac
 STUB

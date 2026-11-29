@@ -48,10 +48,13 @@ rsh "$CHROOT sed -i 's#https\?://dl-cdn.alpinelinux.org#https://mirrors.aliyun.c
 rsh grep -q mirrors.aliyun.com "$ROOT/etc/apk/repositories" || die "the chroot's apk repositories do not point at mirrors.aliyun.com"
 
 step "2 docker storage ($IMG_SIZE sparse ext4 loop image)"
-if rsh test -f "$IMG"; then echo "   present (never re-created)"; else
-  rsh "truncate -s $IMG_SIZE $IMG && mke2fs -q -t ext4 -F $IMG && chmod 600 $IMG" || die "could not create $IMG"
-  echo "   created $IMG"
-fi
+# One remote command that must answer: with a separate existence check, an adb hiccup on the check would
+# read as "absent" and the next call would reformat the image holding every container.
+case "$(rsh "if [ -e $IMG ]; then echo present; else truncate -s $IMG_SIZE $IMG && mke2fs -q -t ext4 -F $IMG && chmod 600 $IMG && echo created; fi" | tr -d '\r')" in
+  present) echo "   present (never re-created)" ;;
+  created) echo "   created $IMG" ;;
+  *) die "could not tell whether $IMG exists (adb error?); nothing was changed" ;;
+esac
 
 step "3 boot hook and mounts"
 adb -s "$ADB_TARGET" push native/docker-node "$HOOK" >>"$LOG_FILE"
