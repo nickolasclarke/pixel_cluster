@@ -42,8 +42,11 @@ do_mount() { # any failed mount fails the whole step: Docker must never write in
   if ! mounted "$ROOT/dev"; then mount -o bind /dev "$ROOT/dev" && $BB mount --make-slave "$ROOT/dev" || return 1; fi
   mounted "$ROOT/dev/pts" || mount -t devpts devpts "$ROOT/dev/pts" || return 1
   # /run on tmpfs: dockerd and containerd refuse to start over a pid file whose pid is alive, and after a crash a
-  # stale pid on /data can name any Android process
-  mounted "$ROOT/run" || mount -t tmpfs -o mode=755,nosuid,nodev tmpfs "$ROOT/run" || return 1
+  # stale pid on /data can name any Android process. Never under a running dockerd, though: the tmpfs would hide
+  # its sockets (a node set up before /run was tmpfs keeps its old /run until the next boot).
+  if ! mounted "$ROOT/run" && ! pgrep -x dockerd >/dev/null; then
+    mount -t tmpfs -o mode=755,nosuid,nodev tmpfs "$ROOT/run" || return 1
+  fi
   # Alpine's iptables locks /run/xtables.lock: make that netd's lock, so whole-table rewrites never interleave
   [ -e "$ROOT/run/xtables.lock" ] || : > "$ROOT/run/xtables.lock"
   mounted "$ROOT/run/xtables.lock" || mount --bind /system/etc/xtables.lock "$ROOT/run/xtables.lock" || return 1

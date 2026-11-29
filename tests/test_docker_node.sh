@@ -21,7 +21,7 @@ STUB
   printf '#!/bin/sh\necho "ping $*" >> "%s/calls"\nexit 1\n' "$d" > "$d/bin/ping"
   chmod +x "$d/bin/"*; : > "$d/calls"; : > "$d/mounts"
   if [ "$1" = yes ]; then for m in var/lib/docker proc sys dev dev/pts; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
-  if [ "$1" = yes ]; then echo "x $d/root x rw 0 0" >> "$d/mounts"; for m in sys run run/xtables.lock; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
+  if [ "$1" = yes ]; then echo "x $d/root x rw 0 0" >> "$d/mounts"; for m in sys ${OMIT_RUN:+-}run run/xtables.lock; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
   printf '#!/bin/sh\necho "busybox $*" >> "%s/calls"\n' "$d" > "$d/bin/bb"; chmod +x "$d/bin/bb"
   mkdir -p "$d/cg"; ROOT="$d/root" IMG="$d/docker.ext4" PROC_MOUNTS="$d/mounts" CGROUP_ROOT="$d/cg" BB=bb KEEPALIVE_INTERVAL=0.05 IP=ip PATH="$d/bin:$PATH" \
     timeout 1 sh native/docker-node "$3" >/dev/null 2>&1; echo "rc=$?" >> "$d/calls"
@@ -84,3 +84,4 @@ assert_eq "yes" "$(echo "$out" | grep -A1 '^mount --bind R R$' | grep -q '^busyb
 assert_eq "yes" "$(echo "$out" | grep -A1 '^mount -o bind /dev R/dev$' | grep -q '^busybox mount --make-slave R/dev$' && echo yes)" "docker-node makes the chroot's /dev a slave (its devpts must not land on Android's /dev/pts)"
 assert_eq "yes" "$(echo "$out" | grep -A1 '^mount --rbind /sys R/sys$' | grep -q '^busybox mount --make-rslave R/sys$' && echo yes)" "docker-node makes the chroot's /sys a recursive slave"
 assert_eq "yes" "$(echo "$out" | sed -n '/^--own-cgroup/,$p' | sed -n 2p | grep -qE '^[0-9]+$' && echo yes)" "docker-node up moves itself into its own cgroup (an adbd restart kills adbd's cgroup)"
+assert_eq "" "$(OMIT_RUN=1 dn_run yes yes up | grep 'tmpfs')" "docker-node never mounts a tmpfs /run under a running dockerd (it would hide docker.sock)"
