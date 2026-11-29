@@ -203,6 +203,17 @@ Unlimited / SSH on), **Restart** in the app (the VM always starts early), Settin
   key names/pins on the real serial. Lost on reboot without root. Reaching ADB from outside the LAN
   needs the Tailscale Android app logged in on the phone (done, see below): `adb connect <phone
   tailnet IP>:5555`.
+- After a reboot, without USB (done on both phones 2026-11-29): Nick turns on Developer options >
+  Wireless debugging. It listens on a random port (6 Pro 45439, Pixel 7 39287 that day) on both the
+  LAN and tailnet addresses. mDNS discovery (`adb mdns services`, `avahi-browse`) saw nothing on the
+  clarke Wi-Fi, so read the port off the phone's screen or port-scan for it. An unpaired laptop gets
+  `failed to connect`, with `SSLV3_ALERT_CERTIFICATE_UNKNOWN` in `/tmp/adb.$UID.log`. Pair once from
+  "Pair device with pairing code": `adb pair <tailnet IP>:<pairing port> <code>` works over the
+  tailnet, and the pairing port closes when the phone's screen turns off. Then `adb connect
+  <IP>:<port>`, `adb -s <IP>:<port> tcpip 5555` (5555 open within 2 s) and `adb connect <IP>:5555`.
+  The new transport can answer `device offline` for its first second. Then start the watchdog again
+  (the watchdog block of `bin/phone-provision`, step 3). Whether the pairing survives a reboot is
+  not yet verified.
 - Tailscale Android app login (done on both phones 2026-11-06, driven over adb with `uiautomator
   dump` + `input tap`): accept the VPN consent dialog (it only appears with the screen on; with the
   screen off the app shows "VPN permission needed", tap Try again), tap Get Started and close the
