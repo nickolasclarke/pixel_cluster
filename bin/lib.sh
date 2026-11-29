@@ -133,20 +133,24 @@ dk_post() { # <path> <json-body>
 DOKPLOY_SSHKEY_ID="46etDVagTkjFQka2nEbhV"   # Dokploy ssh key "pixel_6", installed in every node
 dokploy_ensure_server() { # <name> <ip> <port> <description> → serverId. Creates the deploy server (root,
   # DOKPLOY_SSHKEY_ID) when Dokploy has none by that name, updates its IP when it moved, else leaves it.
-  # What it did goes to stderr; setup and validate stay with the caller.
+  # What it did goes to stderr; setup and validate stay with the caller. Any API failure dies: callers use
+  # SID=$(...), where set -e does not reach inside the function.
   local servers sid cur fields
   servers=$(mktemp); dk_get server.all > "$servers" || { rm -f "$servers"; die "cannot list Dokploy servers"; }
   sid=$(find_server_id "$servers" "$1"); rm -f "$servers"
   fields=$(python3 -I -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "description": sys.argv[4], "ipAddress": sys.argv[2],
     "port": int(sys.argv[3]), "username": "root", "sshKeyId": sys.argv[5], "serverType": "deploy"})[1:-1])' "$1" "$2" "$3" "$4" "$DOKPLOY_SSHKEY_ID")
   if [ -z "$sid" ]; then
-    sid=$(dk_post server.create "{$fields}" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["serverId"])')
+    sid=$(dk_post server.create "{$fields}" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["serverId"])' 2>/dev/null) \
+      || die "Dokploy server.create failed for $1"
+    [ -n "$sid" ] || die "Dokploy server.create returned no serverId for $1"
     echo "   created server $sid" >&2
   else
-    cur=$(dk_get "server.one?serverId=$sid" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["ipAddress"])')
+    cur=$(dk_get "server.one?serverId=$sid" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["ipAddress"])' 2>/dev/null) \
+      || die "Dokploy server.one failed for $sid"
     if [ "$cur" != "$2" ]; then
       # the REST server.update needs every field, including serverType (runbook)
-      dk_post server.update "{\"serverId\": \"$sid\", $fields}" >/dev/null
+      dk_post server.update "{\"serverId\": \"$sid\", $fields}" >/dev/null || die "Dokploy server.update failed for $sid"
       echo "   updated server IP $cur -> $2" >&2
     else echo "   server exists: $sid" >&2; fi
   fi

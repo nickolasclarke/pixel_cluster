@@ -166,3 +166,27 @@ nak_run() { # <operator key file name or "none"> → node_authorized_keys output
 assert_eq $'ssh-ed25519 DOKPLOYKEY dokploy\nssh-ed25519 OPERATORKEY nick@laptop\nrc=0' "$(nak_run id_ed25519.pub)" "node_authorized_keys prints Dokploy's key, then the operator's"
 assert_eq "ssh-ed25519 OPERATORKEY nick@laptop" "$(nak_run id_rsa.pub | sed -n 2p)" "node_authorized_keys falls back to the operator's id_rsa.pub"
 assert_eq "rc=1" "$(nak_run none | tail -1)" "node_authorized_keys fails without an operator key"
+# API failures must stop the caller (set -e), not hand back a stale or empty serverId
+desf_run() { # <failing endpoint> <name> <ip> <current ip> → what a set -e caller prints, then "rc=<exit>"
+  local d out rc; d=$(mktemp -d)
+  cat > "$d/curl" <<STUB
+#!/bin/bash
+m=GET; url=""
+while [ \$# -gt 0 ]; do case "\$1" in -X) m=\$2; shift ;; http*) url=\$1 ;; esac; shift; done
+path=\${url#*/api/}
+case "\$path" in $1*) exit 22 ;; esac
+case "\$path" in
+  server.all) cat "$PWD/tests/fixtures/dokploy-servers.json" ;;
+  server.one*) echo '{"ipAddress":"$4"}' ;;
+  server.create) echo '{"serverId":"NEWSERVER"}' ;;
+  *) echo '{}' ;;
+esac
+STUB
+  chmod +x "$d/curl"
+  out=$(DOKPLOY_TOKEN=x PATH="$d:$PATH" bash -c 'set -euo pipefail; source bin/lib.sh; SID=$(dokploy_ensure_server "$1" "$2" 2222 test); echo "SID=[$SID]"' _ "$2" "$3" 2>/dev/null); rc=$?
+  printf '%s\nrc=%s\n' "$out" "$rc"; rm -rf "$d"
+}
+assert_eq "rc=1" "$(desf_run server.create oneplus-8t-native 100.64.0.8 - | tail -1)" "dokploy_ensure_server stops its caller when server.create fails"
+assert_eq "rc=1" "$(desf_run server.update pixel-7-podroid 100.64.0.11 100.64.0.9 | tail -1)" "dokploy_ensure_server stops its caller when server.update fails (no stale serverId)"
+assert_eq "rc=1" "$(desf_run server.one pixel-7-podroid 100.64.0.11 100.64.0.9 | tail -1)" "dokploy_ensure_server stops its caller when server.one fails"
+assert_eq "rc=1" "$(desf_run server.all oneplus-8t-native 100.64.0.8 - | tail -1)" "dokploy_ensure_server stops its caller when server.all fails"
