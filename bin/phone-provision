@@ -120,6 +120,7 @@ step "5 guest packages, sshd:$GUEST_SSH_PORT, keys, cron, forwards"
 DOKPLOY_PUB=$(dk_get sshKey.all | python3 -I -c 'import sys,json; print([k for k in json.load(sys.stdin) if k["sshKeyId"]==sys.argv[1]][0]["publicKey"].strip())' "$DOKPLOY_SSHKEY_ID")
 OPERATOR_PUB=$(cat ~/.ssh/id_ed25519.pub 2>/dev/null || cat ~/.ssh/id_rsa.pub 2>/dev/null) || die "no ~/.ssh/id_ed25519.pub or id_rsa.pub: the operator key is installed in every guest"
 KEEPALIVE_B64=$(base64 -w0 guest/tailnet-keepalive)
+SWAP_B64=$(base64 -w0 guest/ensure-swap)
 DAEMON_JSON=$(docker_daemon_json_overlay2 "$(gsh "cat /etc/docker/daemon.json 2>/dev/null" </dev/null)")
 FORWARDS=$(awk '{printf "/usr/local/bin/podroid-forward list | grep -q \"^%s %s %s\" || /usr/local/bin/podroid-forward add %s %s %s\n",$1,$2,$3,$1,$2,$3}' pins/forwards)
 gsh "bash -sx" 2>>"$LOG_FILE" <<GUEST || die "guest configuration failed (see $LOG_FILE)"
@@ -153,6 +154,8 @@ rc-update -q add tailscale default; rc-service -q tailscale start >/dev/null 2>&
 # box stays unreachable (see guest/tailnet-keepalive); a cron was too slow for the NAT mappings.
 crontab -l 2>/dev/null | grep -v 'tailscale ping' | crontab - 2>/dev/null || true
 mkdir -p /usr/local/sbin; echo '$KEEPALIVE_B64' | base64 -d > /usr/local/sbin/tailnet-keepalive; chmod +x /usr/local/sbin/tailnet-keepalive
+# swap file below Podroid's zram: a container's memory spike slows the guest instead of OOM-killing it
+echo '$SWAP_B64' | base64 -d > /usr/local/sbin/ensure-swap; chmod +x /usr/local/sbin/ensure-swap; /usr/local/sbin/ensure-swap
 cat > /etc/init.d/tailnet-keepalive <<'RC'
 #!/sbin/openrc-run
 description="Keep the direct tailnet path to the Dokploy box open and recover the tether address"
