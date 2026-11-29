@@ -11,7 +11,7 @@ dn_run() { # <mounted: yes|no> <running: yes|no> <subcommand> → the stub call 
 #!/bin/sh
 echo "ip \$*" >> "$d/calls"
 case "\$*" in
-  *"route show table wlan0"*) echo "default via 192.168.15.1 dev wlan0 proto static" ;;
+  *"route show table wlan0"*) [ "\${NO_GW:-0}" = 1 ] || echo "default via 192.168.15.1 dev wlan0 proto static" ;;
   *"route show table all"*) [ "\${VPN_UP:-yes}" = yes ] && printf '100.100.100.100 dev tun1 table tun1 proto static scope link\n100.100.100.100 dev tun1 table tun1_local proto static scope link\n' ;;
   *"rule show pref"*) [ "$1" = yes ] && echo "21000: from all lookup tun1 lookup wlan0 lookup main" ;;
 esac
@@ -57,3 +57,20 @@ out=$(VPN_UP=no dn_run no no up)
 assert_eq "" "$(echo "$out" | grep '^ip rule add' | grep tun)" "docker-node adds no Tailscale rules before Tailscale is up"
 assert_eq "yes" "$(echo "$out" | grep -q '^ip rule add pref 21002 iif docker0 lookup wlan0' && echo yes)" "docker-node still routes Docker over Wi-Fi before Tailscale is up"
 assert_eq "yes" "$([ "$(dn_run no no keepalive | grep -c '^ip rule add pref 21000')" -ge 2 ] && echo yes)" "docker-node keepalive keeps re-asserting the routing rules"
+# Over adb, `up` must hand back the caller's output: a keepalive that runs forever may not hold it open
+up_returns() { # -> exit code of `docker-node up | cat` under a 4 s timeout (124 = the pipe was held open)
+  local d rc; d=$(mktemp -d); mkdir -p "$d/bin" "$d/root/etc" "$d/cg"
+  for c in mount chroot chcon stop start setprop ping; do printf '#!/bin/sh\nexit 0\n' > "$d/bin/$c"; done
+  printf '#!/bin/sh\ncase "$*" in *"table wlan0"*) echo "default via 192.168.15.1 dev wlan0" ;; esac\nexit 0\n' > "$d/bin/ip"
+  printf '#!/bin/sh\ncase "$1" in sys.boot_completed) echo 1 ;; esac\n' > "$d/bin/getprop"
+  printf '#!/bin/sh\nexit 1\n' > "$d/bin/pidof"; cp "$d/bin/pidof" "$d/bin/pgrep"
+  printf '#!/bin/sh\nexec sleep 10\n' > "$d/bin/setsid"   # the keepalive: never returns
+  chmod +x "$d/bin/"*; : > "$d/mounts"
+  ROOT="$d/root" IMG="$d/img" PROC_MOUNTS="$d/mounts" CGROUP_ROOT="$d/cg" IP=ip PATH="$d/bin:$PATH" \
+    timeout 4 bash -c 'bash native/docker-node up | cat' >/dev/null 2>&1; rc=$?   # bash, like Android's mksh, forks a background list
+  pkill -f "$d/bin" 2>/dev/null; rm -rf "$d"; echo "$rc"
+}
+assert_eq "0" "$(up_returns)" "docker-node up returns while its keepalive keeps running (nothing holds adb's output)"
+out=$(NO_GW=1 dn_run no no up)
+assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*dockerd' && echo yes)" "docker-node up still starts Docker when Wi-Fi has no gateway yet"
+assert_eq "nameserver 192.168.15.1" "$(dn_run no no keepalive | sed -n '/^--resolv/,/^--subtree/p' | sed -n 2p)" "docker-node keepalive refreshes the chroot's DNS (the phone may move to another Wi-Fi)"

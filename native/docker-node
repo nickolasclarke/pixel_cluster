@@ -7,8 +7,8 @@
 #              camera on a node), the pids cgroup controller, Docker's routing rules, dockerd and sshd started
 #              in the chroot, keepalive started; each only if not already done, so a re-run changes nothing
 #   keepalive  every KEEPALIVE_INTERVAL s: re-asserts the routing rules (the Tailscale table only exists once
-#              the VPN is up) and pings the Dokploy box through the VPN, since the box reaches the phone only
-#              over a direct path that the phone keeps open
+#              the VPN is up), refreshes the chroot's DNS (Wi-Fi may change), and pings the Dokploy box through
+#              the VPN, since the box reaches the phone only over a direct path that the phone keeps open
 # What each step is for, and how it was found: docs/runbook.md, "Native Docker on the 8T".
 # Env (tests): ROOT, IMG, PROC_MOUNTS, CGROUP_ROOT, KEEPALIVE_INTERVAL, IP (Android's iproute2, not Magisk's busybox ip)
 ROOT=${ROOT:-/data/docker-node/root}
@@ -40,8 +40,13 @@ do_mount() { # any failed mount fails the whole step: Docker must never write in
   # Alpine's iptables locks /run/xtables.lock: make that netd's lock, so whole-table rewrites never interleave
   [ -e "$ROOT/run/xtables.lock" ] || : > "$ROOT/run/xtables.lock"
   mounted "$ROOT/run/xtables.lock" || mount --bind /system/etc/xtables.lock "$ROOT/run/xtables.lock" || return 1
+  do_dns
+  return 0
+}
+
+do_dns() { # the chroot's DNS is the Wi-Fi gateway; nothing to do while Wi-Fi has no gateway (early in boot)
   gw=$($IP route show table wlan0 | awk '/^default/ {print $3; exit}')
-  [ -n "$gw" ] && echo "nameserver $gw" > "$ROOT/etc/resolv.conf"
+  if [ -n "$gw" ]; then echo "nameserver $gw" > "$ROOT/etc/resolv.conf"; fi
 }
 
 vpn_table() { # Android's routing table for the Tailscale VPN (the one holding 100.100.100.100), or nothing
@@ -77,11 +82,15 @@ do_up() {
   # DOCKER_RAMDISK: runc cannot pivot_root from inside a chroot (EINVAL) and switches containers with chroot
   pidof dockerd >/dev/null || in_chroot sh -c 'DOCKER_RAMDISK=true dockerd >/var/log/dockerd.log 2>&1 &'
   pidof sshd >/dev/null || in_chroot /usr/sbin/sshd
-  pgrep -f 'docker-node.* keepalive' >/dev/null || setsid sh "$0" keepalive </dev/null >/dev/null 2>&1 &
+  # a plain background command, not `pgrep || setsid … &`: mksh runs a background list in a subshell that
+  # keeps the caller's output open while it waits, which hangs native-provision's `adb shell … up`
+  if ! pgrep -f 'docker-node.* keepalive' >/dev/null; then
+    setsid sh "$0" keepalive </dev/null >/dev/null 2>&1 &
+  fi
 }
 
 do_keepalive() {
-  while :; do do_rules; ping -c 1 -W 5 "$BOX" >/dev/null 2>&1; sleep "$KEEPALIVE_INTERVAL"; done
+  while :; do do_rules; do_dns; ping -c 1 -W 5 "$BOX" >/dev/null 2>&1; sleep "$KEEPALIVE_INTERVAL"; done
 }
 
 case "${1:-up}" in
