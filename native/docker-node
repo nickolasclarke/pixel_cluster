@@ -4,22 +4,27 @@
 #   mount      mounts Docker's ext4 loop image and proc, sys, dev and devpts into the Alpine chroot, and points
 #              the chroot's DNS at the Wi-Fi gateway (the router: mainland resolvers poison foreign names)
 #   up         mount, then: network adb on 5555 (survives reboots, issue #1), camera services stopped (no
-#              camera on a node), dockerd and sshd started in the chroot, keepalive started; each only if not
-#              already done, so a re-run changes nothing
-#   keepalive  pings the Dokploy box every KEEPALIVE_INTERVAL s through the Android Tailscale VPN, forever:
-#              the box reaches the phone only over a direct path that the phone keeps open
-# Env (tests): ROOT, IMG, PROC_MOUNTS, KEEPALIVE_INTERVAL, IP (Android's iproute2; Magisk's busybox has its own)
+#              camera on a node), the pids cgroup controller, Docker's routing rules, dockerd and sshd started
+#              in the chroot, keepalive started; each only if not already done, so a re-run changes nothing
+#   keepalive  every KEEPALIVE_INTERVAL s: re-asserts the routing rules (the Tailscale table only exists once
+#              the VPN is up) and pings the Dokploy box through the VPN, since the box reaches the phone only
+#              over a direct path that the phone keeps open
+# What each step is for, and how it was found: docs/runbook.md, "Native Docker on the 8T".
+# Env (tests): ROOT, IMG, PROC_MOUNTS, CGROUP_ROOT, KEEPALIVE_INTERVAL, IP (Android's iproute2, not Magisk's busybox ip)
 ROOT=${ROOT:-/data/docker-node/root}
 IMG=${IMG:-/data/docker-node/docker.ext4}
 PROC_MOUNTS=${PROC_MOUNTS:-/proc/mounts}
+CGROUP_ROOT=${CGROUP_ROOT:-/sys/fs/cgroup}
 KEEPALIVE_INTERVAL=${KEEPALIVE_INTERVAL:-20}
 IP=${IP:-/system/bin/ip}
 BOX=100.64.0.7
-in_chroot() { chroot "$ROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$@"; }
+in_chroot() { chroot "$ROOT" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$@"; }
 mounted() { grep -q " $1 " "$PROC_MOUNTS"; }
 
 do_mount() { # any failed mount fails the whole step: Docker must never write into the chroot on /data
-  mkdir -p "$ROOT/var/lib/docker" "$ROOT/dev/pts"
+  mkdir -p "$ROOT/var/lib/docker" "$ROOT/dev/pts" "$ROOT/run"
+  # runc makes / a slave mount, which needs / to be a mount point: bind the chroot onto itself first
+  mounted "$ROOT" || mount --bind "$ROOT" "$ROOT" || return 1
   if ! mounted "$ROOT/var/lib/docker"; then
     # A file under /data is system_data_root_file, which SELinux lets no loop device read; vold_data_file
     # (Android's OBB/ASEC loop images) it may. Re-applied every boot in case Android relabels /data.
@@ -27,11 +32,39 @@ do_mount() { # any failed mount fails the whole step: Docker must never write in
     mount -o loop -t ext4 "$IMG" "$ROOT/var/lib/docker" || return 1
   fi
   mounted "$ROOT/proc" || mount -t proc proc "$ROOT/proc" || return 1
-  mounted "$ROOT/sys" || mount -o bind /sys "$ROOT/sys" || return 1
+  # recursive: netd's iptables rules pin bpf programs under /sys/fs/bpf, and the kernel re-resolves those paths
+  # in the caller's root on every table rewrite; Android's cgroup v2 (/sys/fs/cgroup) comes along for Docker
+  mounted "$ROOT/sys" || mount --rbind /sys "$ROOT/sys" || return 1
   mounted "$ROOT/dev" || mount -o bind /dev "$ROOT/dev" || return 1
   mounted "$ROOT/dev/pts" || mount -t devpts devpts "$ROOT/dev/pts" || return 1
+  # Alpine's iptables locks /run/xtables.lock: make that netd's lock, so whole-table rewrites never interleave
+  [ -e "$ROOT/run/xtables.lock" ] || : > "$ROOT/run/xtables.lock"
+  mounted "$ROOT/run/xtables.lock" || mount --bind /system/etc/xtables.lock "$ROOT/run/xtables.lock" || return 1
   gw=$($IP route show table wlan0 | awk '/^default/ {print $3; exit}')
   [ -n "$gw" ] && echo "nameserver $gw" > "$ROOT/etc/resolv.conf"
+}
+
+vpn_table() { # Android's routing table for the Tailscale VPN (the one holding 100.100.100.100), or nothing
+  $IP route show table all | awk '$1 == "100.100.100.100" { for (i = 2; i < NF; i++) if ($i == "table" && $(i + 1) !~ /_local$/) { print $(i + 1); exit } }'
+}
+ensure_rule() { # <pref> <selector...> lookup <table>: add unless that pref already looks up that table
+  pref=$1; shift
+  for table; do :; done
+  $IP rule show pref "$pref" | grep -q "lookup $table" && return 0
+  $IP rule del pref "$pref" 2>/dev/null
+  $IP rule add pref "$pref" "$@"
+}
+do_rules() { # Android routes by policy and has no rule for forwarded traffic: Docker's bridges reach tailnet
+  # peers through the VPN's table and everything else through Wi-Fi's, and replies come back via main,
+  # where Docker's bridge routes live. Interface and table names only, so a new Wi-Fi subnet changes nothing.
+  vpn=$(vpn_table)
+  if [ -n "$vpn" ]; then
+    ensure_rule 21000 iif docker0 lookup "$vpn"
+    ensure_rule 21001 iif docker_gwbridge lookup "$vpn"
+  fi
+  ensure_rule 21002 iif docker0 lookup wlan0
+  ensure_rule 21003 iif docker_gwbridge lookup wlan0
+  ensure_rule 21004 lookup main
 }
 
 do_up() {
@@ -42,13 +75,17 @@ do_up() {
   fi
   stop cameraserver; stop vendor.camera-provider-2-4
   do_mount || exit 1
-  pidof dockerd >/dev/null || in_chroot sh -c 'dockerd >/var/log/dockerd.log 2>&1 &'
+  # cgroup v2 is Android's own tree: memory is enabled, pids must be (cpu, cpuset and io stay on Android's v1)
+  grep -qw pids "$CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null || echo +pids > "$CGROUP_ROOT/cgroup.subtree_control"
+  do_rules
+  # DOCKER_RAMDISK: runc cannot pivot_root from inside a chroot (EINVAL) and switches containers with chroot
+  pidof dockerd >/dev/null || in_chroot sh -c 'DOCKER_RAMDISK=true dockerd >/var/log/dockerd.log 2>&1 &'
   pidof sshd >/dev/null || in_chroot /usr/sbin/sshd
   pgrep -f 'docker-node.* keepalive' >/dev/null || setsid sh "$0" keepalive </dev/null >/dev/null 2>&1 &
 }
 
 do_keepalive() {
-  while :; do ping -c 1 -W 5 "$BOX" >/dev/null 2>&1; sleep "$KEEPALIVE_INTERVAL"; done
+  while :; do do_rules; ping -c 1 -W 5 "$BOX" >/dev/null 2>&1; sleep "$KEEPALIVE_INTERVAL"; done
 }
 
 case "${1:-up}" in

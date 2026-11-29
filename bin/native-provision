@@ -55,8 +55,14 @@ rsh chmod 755 "$HOOK"
 rsh "$HOOK mount" || die "docker-node mount failed"
 
 step "4 packages"
-rsh "$CHROOT apk add -q docker containerd runc iptables ip6tables openssh-server bash curl" >>"$LOG_FILE" 2>&1 \
+rsh "$CHROOT apk add -q docker containerd runc iptables iptables-legacy ip6tables openssh-server bash curl" >>"$LOG_FILE" 2>&1 \
   || die "apk add failed in the chroot (see $LOG_FILE)"
+# Alpine's iptables is the nf_tables variant and the kernel has no nf_tables; Docker finds the legacy tools
+# first on its PATH (/usr/local/sbin). Not Android's own iptables: it lacks the ipvs match swarm's ingress uses.
+rsh "mkdir -p $ROOT/usr/local/sbin"
+for t in iptables ip6tables; do for s in "" -save -restore; do
+  rsh "ln -sf /usr/sbin/$t-legacy$s $ROOT/usr/local/sbin/$t$s"
+done; done
 
 step "5 docker and sshd config"
 adb -s "$ADB_TARGET" push native/daemon.json "$ROOT/etc/docker/daemon.json" >>"$LOG_FILE"

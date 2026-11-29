@@ -7,13 +7,24 @@ dn_run() { # <mounted: yes|no> <running: yes|no> <subcommand> → the stub call 
   printf '#!/bin/sh\ncase "$1" in sys.boot_completed) echo 1 ;; service.adb.tcp.port) echo "" ;; esac\n' > "$d/bin/getprop"
   printf '#!/bin/sh\necho "mount $*" >> "%s/calls"\n[ "${MOUNT_FAILS:-0}" = 0 ]\n' "$d" > "$d/bin/mount"
   printf '#!/bin/sh\n[ "%s" = yes ]\n' "$2" > "$d/bin/pidof"; cp "$d/bin/pidof" "$d/bin/pgrep"
-  printf '#!/bin/sh\necho "ip $*" >> "%s/calls"\ncase "$*" in *"route show table wlan0"*) echo "default via 192.168.15.1 dev wlan0 proto static" ;; esac\n' "$d" > "$d/bin/ip"
+  cat > "$d/bin/ip" <<STUB
+#!/bin/sh
+echo "ip \$*" >> "$d/calls"
+case "\$*" in
+  *"route show table wlan0"*) echo "default via 192.168.15.1 dev wlan0 proto static" ;;
+  *"route show table all"*) [ "\${VPN_UP:-yes}" = yes ] && printf '100.100.100.100 dev tun1 table tun1 proto static scope link\n100.100.100.100 dev tun1 table tun1_local proto static scope link\n' ;;
+  *"rule show pref"*) [ "$1" = yes ] && echo "21000: from all lookup tun1 lookup wlan0 lookup main" ;;
+esac
+exit 0
+STUB
   printf '#!/bin/sh\necho "ping $*" >> "%s/calls"\nexit 1\n' "$d" > "$d/bin/ping"
   chmod +x "$d/bin/"*; : > "$d/calls"; : > "$d/mounts"
   if [ "$1" = yes ]; then for m in var/lib/docker proc sys dev dev/pts; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
-  ROOT="$d/root" IMG="$d/docker.ext4" PROC_MOUNTS="$d/mounts" KEEPALIVE_INTERVAL=0.05 IP=ip PATH="$d/bin:$PATH" \
+  if [ "$1" = yes ]; then echo "x $d/root x rw 0 0" >> "$d/mounts"; for m in sys run/xtables.lock; do echo "x $d/root/$m x rw 0 0" >> "$d/mounts"; done; fi
+  mkdir -p "$d/cg"; ROOT="$d/root" IMG="$d/docker.ext4" PROC_MOUNTS="$d/mounts" CGROUP_ROOT="$d/cg" KEEPALIVE_INTERVAL=0.05 IP=ip PATH="$d/bin:$PATH" \
     timeout 1 sh native/docker-node "$3" >/dev/null 2>&1; echo "rc=$?" >> "$d/calls"
-  sed "s#$d/root#R#g; s#$d#D#g" "$d/calls"; echo "--resolv"; cat "$d/root/etc/resolv.conf" 2>/dev/null; rm -rf "$d"
+  sed "s#$d/root#R#g; s#$d#D#g" "$d/calls"; echo "--resolv"; cat "$d/root/etc/resolv.conf" 2>/dev/null
+  echo "--subtree"; cat "$d/cg/cgroup.subtree_control" 2>/dev/null; rm -rf "$d"
 }
 out=$(dn_run no no up)
 assert_eq "yes" "$(echo "$out" | grep -q '^mount -o loop -t ext4 D/docker.ext4 R/var/lib/docker' && echo yes)" "docker-node up mounts the loop image on a fresh boot"
@@ -21,7 +32,7 @@ assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*dockerd' && echo yes)" "do
 assert_eq "yes" "$(echo "$out" | grep -q '^chroot R .*sshd' && echo yes)" "docker-node up starts sshd in the chroot on a fresh boot"
 assert_eq "setprop service.adb.tcp.port 5555" "$(echo "$out" | grep '^setprop')" "docker-node up turns on network adb at boot"
 assert_eq $'stop cameraserver\nstop vendor.camera-provider-2-4' "$(echo "$out" | grep '^stop' | grep camera)" "docker-node up stops the camera services"
-assert_eq "nameserver 192.168.15.1" "$(echo "$out" | sed -n '/^--resolv/,$p' | tail -1)" "docker-node mount points the chroot's DNS at the Wi-Fi gateway"
+assert_eq "nameserver 192.168.15.1" "$(echo "$out" | sed -n '/^--resolv/,/^--subtree/p' | sed -n 2p)" "docker-node mount points the chroot's DNS at the Wi-Fi gateway"
 out=$(dn_run yes yes up)
 assert_eq "" "$(echo "$out" | grep -E '^mount|dockerd|sshd')" "docker-node up is idempotent"
 assert_eq "yes" "$([ "$(dn_run no no keepalive | grep -c '^ping .*100.64.0.7')" -ge 3 ] && echo yes)" "docker-node keepalive keeps pinging after failures"
@@ -29,3 +40,20 @@ assert_eq "chcon u:object_r:vold_data_file:s0 D/docker.ext4" "$(dn_run no no mou
 out=$(MOUNT_FAILS=1 dn_run no no up)
 assert_eq "rc=1" "$(echo "$out" | grep '^rc=')" "docker-node up fails when a mount fails"
 assert_eq "" "$(echo "$out" | grep -E 'dockerd|sshd')" "docker-node up starts nothing when a mount fails"
+out=$(dn_run no no up)
+assert_eq "mount --bind R R" "$(echo "$out" | grep '^mount' | head -1)" "docker-node binds the chroot onto itself before any other mount (runc needs / to be a mount point)"
+assert_eq "yes" "$(echo "$out" | grep -q '^mount --rbind /sys R/sys' && echo yes)" "docker-node binds /sys recursively (netd's pinned bpf programs, cgroup v2)"
+assert_eq "yes" "$(echo "$out" | grep -q '^mount --bind /system/etc/xtables.lock R/run/xtables.lock' && echo yes)" "docker-node shares Android's xtables lock with the chroot's iptables"
+assert_eq "+pids" "$(echo "$out" | sed -n '/^--subtree/,$p' | sed -n 2p)" "docker-node enables the pids controller for Docker's cgroups"
+assert_eq "yes" "$(echo "$out" | grep '^chroot R ' | grep -q 'DOCKER_RAMDISK=true dockerd' && echo yes)" "docker-node starts dockerd without pivot_root (DOCKER_RAMDISK)"
+assert_eq "ip rule add pref 21000 iif docker0 lookup tun1
+ip rule add pref 21001 iif docker_gwbridge lookup tun1
+ip rule add pref 21002 iif docker0 lookup wlan0
+ip rule add pref 21003 iif docker_gwbridge lookup wlan0
+ip rule add pref 21004 lookup main" "$(echo "$out" | grep '^ip rule add')" "docker-node routes Docker's bridges through the Tailscale table, then Wi-Fi, and back via main"
+assert_eq "" "$(echo "$out" | grep '^ip rule' | grep -E '[0-9]+\.[0-9]+\.')" "docker-node ip rules do not name an address"
+assert_eq "" "$(dn_run yes yes up | grep '^ip rule add')" "docker-node adds no ip rule that is already there"
+out=$(VPN_UP=no dn_run no no up)
+assert_eq "" "$(echo "$out" | grep '^ip rule add' | grep tun)" "docker-node adds no Tailscale rules before Tailscale is up"
+assert_eq "yes" "$(echo "$out" | grep -q '^ip rule add pref 21002 iif docker0 lookup wlan0' && echo yes)" "docker-node still routes Docker over Wi-Fi before Tailscale is up"
+assert_eq "yes" "$([ "$(dn_run no no keepalive | grep -c '^ip rule add pref 21000')" -ge 2 ] && echo yes)" "docker-node keepalive keeps re-asserting the routing rules"

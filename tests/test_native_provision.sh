@@ -31,3 +31,27 @@ assert_eq "yes" "$(np_run no | grep -q 'truncate -s 64G /data/docker-node/docker
 assert_eq "yes" "$(np_run no | grep 'truncate -s 64G' | grep -q 'chmod 600 /data/docker-node/docker.ext4' && echo yes)" "native-provision makes a new loop image readable by root only"
 assert_eq "" "$(np_run no no | grep -E 'docker.ext4')" "native-provision stops when the chroot's packages would come from dl-cdn"
 assert_eq "yes" "$(np_run yes | grep 'sed -i' | grep -q 'chroot /data/docker-node/root' && echo yes)" "native-provision rewrites the repositories with the chroot's own sed"
+# a run that gets as far as step 6: every adb command succeeds except the hook's "up"; curl and the operator key
+# are stubbed so no real Dokploy call happens
+np_full_run() { # -> the stub adb call log
+  local d; d=$(mktemp -d); mkdir -p "$d/bin" "$d/home/.ssh"
+  echo "ssh-ed25519 OPERATOR x" > "$d/home/.ssh/id_ed25519.pub"
+  cat > "$d/bin/adb" <<STUB
+#!/bin/bash
+echo "\$*" >> "$d/calls"
+case "\$*" in
+  *"shell id -u"*) echo 0 ;;
+  *"docker-node.sh up"*) exit 1 ;;
+  *) exit 0 ;;
+esac
+STUB
+  printf '#!/bin/bash\necho %q\n' '[{"sshKeyId":"46etDVagTkjFQka2nEbhV","publicKey":"ssh-ed25519 DOKPLOY x"}]' > "$d/bin/curl"
+  chmod +x "$d/bin/"*
+  HOME="$d/home" DOKPLOY_TOKEN=x LOG_FILE="$d/log" PATH="$d/bin:$PATH" timeout 20 bin/native-provision 10.9.8.7:5555 >/dev/null 2>&1
+  cat "$d/calls"; rm -rf "$d"
+}
+calls=$(np_full_run)
+assert_eq "yes" "$(echo "$calls" | grep 'apk add' | grep -q 'iptables-legacy' && echo yes)" "native-provision installs Alpine's legacy iptables (the kernel has no nf_tables)"
+assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/iptables-legacy /data/docker-node/root/usr/local/sbin/iptables' && echo yes)" "native-provision makes legacy iptables the chroot's default for Docker"
+assert_eq "yes" "$(echo "$calls" | grep -q 'ln -sf /usr/sbin/ip6tables-legacy-restore /data/docker-node/root/usr/local/sbin/ip6tables-restore' && echo yes)" "native-provision covers ip6tables and the save/restore tools too"
+assert_eq "False" "$(python3 -I -c 'import json; print(json.load(open("native/daemon.json"))["features"]["containerd-snapshotter"])')" "native daemon.json turns off the containerd image store, as on the guests"
