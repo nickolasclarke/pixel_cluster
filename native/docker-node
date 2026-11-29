@@ -1,0 +1,54 @@
+#!/system/bin/sh
+# docker-node — boot hook of a native Dokploy node (issue #3), installed as /data/adb/service.d/docker-node.sh.
+# Magisk runs it late in boot as root; bin/native-provision runs it over adb root.
+#   mount      mounts Docker's ext4 loop image and proc, sys, dev and devpts into the Alpine chroot, and points
+#              the chroot's DNS at the Wi-Fi gateway (the router: mainland resolvers poison foreign names)
+#   up         mount, then: network adb on 5555 (survives reboots, issue #1), camera services stopped (no
+#              camera on a node), dockerd and sshd started in the chroot, keepalive started; each only if not
+#              already done, so a re-run changes nothing
+#   keepalive  pings the Dokploy box every KEEPALIVE_INTERVAL s through the Android Tailscale VPN, forever:
+#              the box reaches the phone only over a direct path that the phone keeps open
+# Env (tests): ROOT, IMG, PROC_MOUNTS, KEEPALIVE_INTERVAL, IP (Android's iproute2; Magisk's busybox has its own)
+ROOT=${ROOT:-/data/docker-node/root}
+IMG=${IMG:-/data/docker-node/docker.ext4}
+PROC_MOUNTS=${PROC_MOUNTS:-/proc/mounts}
+KEEPALIVE_INTERVAL=${KEEPALIVE_INTERVAL:-20}
+IP=${IP:-/system/bin/ip}
+BOX=100.64.0.7
+in_chroot() { chroot "$ROOT" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$@"; }
+mounted() { grep -q " $1 " "$PROC_MOUNTS"; }
+
+do_mount() {
+  mkdir -p "$ROOT/var/lib/docker" "$ROOT/dev/pts"
+  mounted "$ROOT/var/lib/docker" || mount -o loop -t ext4 "$IMG" "$ROOT/var/lib/docker"
+  mounted "$ROOT/proc" || mount -t proc proc "$ROOT/proc"
+  mounted "$ROOT/sys" || mount -o bind /sys "$ROOT/sys"
+  mounted "$ROOT/dev" || mount -o bind /dev "$ROOT/dev"
+  mounted "$ROOT/dev/pts" || mount -t devpts devpts "$ROOT/dev/pts"
+  gw=$($IP route show table wlan0 | awk '/^default/ {print $3; exit}')
+  [ -n "$gw" ] && echo "nameserver $gw" > "$ROOT/etc/resolv.conf"
+}
+
+do_up() {
+  until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+  if [ "$(getprop service.adb.tcp.port)" != 5555 ]; then
+    # only at boot: over adb tcpip the port is already 5555, and restarting adbd would cut this very session
+    setprop service.adb.tcp.port 5555; stop adbd; start adbd
+  fi
+  stop cameraserver; stop vendor.camera-provider-2-4
+  do_mount
+  pidof dockerd >/dev/null || in_chroot sh -c 'dockerd >/var/log/dockerd.log 2>&1 &'
+  pidof sshd >/dev/null || in_chroot /usr/sbin/sshd
+  pgrep -f 'docker-node.* keepalive' >/dev/null || setsid sh "$0" keepalive </dev/null >/dev/null 2>&1 &
+}
+
+do_keepalive() {
+  while :; do ping -c 1 -W 5 "$BOX" >/dev/null 2>&1; sleep "$KEEPALIVE_INTERVAL"; done
+}
+
+case "${1:-up}" in
+  mount) do_mount ;;
+  up) do_up ;;
+  keepalive) do_keepalive ;;
+  *) echo "usage: docker-node [mount|up|keepalive]" >&2; exit 2 ;;
+esac

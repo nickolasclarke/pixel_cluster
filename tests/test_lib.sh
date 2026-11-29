@@ -132,7 +132,7 @@ assert_eq "" "$(des_run pixel-7-podroid 100.64.0.9 100.64.0.9 | grep '^POST')" "
 
 # --- dokploy_setup_until_ready: run Dokploy's server setup only when validate says not ready, then wait ---
 dsr_run() { # <validate bodies, one per call, space separated: r=ready n=notready> → "rc=<exit>" then the logged POSTs
-  local d rc; d=$(mktemp -d); printf '%s\n' $1 > "$d/answers"
+  local d rc; d=$(mktemp -d); printf '%s\n' "$1" | tr ' ' '\n' > "$d/answers"
   cat > "$d/curl" <<STUB
 #!/bin/bash
 m=GET; url=""
