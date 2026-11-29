@@ -101,3 +101,68 @@ assert_eq "podroid" "$(phone_kind 28161FDH200LY1 "$pf")" "phone_kind reads a pod
 rm -f "$pf"
 assert_eq "pixel-7" "$(android_node_name pixel-7-podroid)" "android_node_name strips -podroid"
 assert_eq "oneplus-8t" "$(android_node_name oneplus-8t-native)" "android_node_name strips -native"
+
+# --- dokploy_ensure_server: create, update the IP, or leave alone (curl stubbed; it logs each API call) ---
+des_run() { # <name> <ip> <current ip that server.one reports> → "<serverId printed>" then the logged POSTs
+  local d out; d=$(mktemp -d)
+  cat > "$d/curl" <<STUB
+#!/bin/bash
+m=GET; url=""; body=""
+while [ \$# -gt 0 ]; do case "\$1" in -X) m=\$2; shift ;; -d) body=\$2; shift ;; http*) url=\$1 ;; esac; shift; done
+path=\${url#*/api/}
+[ "\$m" = POST ] && echo "POST \${path} \$body" >> "$d/posts"
+case "\$path" in
+  server.all) cat "$PWD/tests/fixtures/dokploy-servers.json" ;;
+  server.one*) echo '{"ipAddress":"$3"}' ;;
+  server.create) echo '{"serverId":"NEWSERVER"}' ;;
+  *) echo '{}' ;;
+esac
+STUB
+  chmod +x "$d/curl"
+  out=$(DOKPLOY_TOKEN=x PATH="$d:$PATH" dokploy_ensure_server "$1" "$2" 2222 "test phone" 2>/dev/null)
+  echo "$out"; cat "$d/posts" 2>/dev/null; rm -rf "$d"
+}
+out=$(des_run oneplus-8t-native 100.64.0.8 -)
+assert_eq "NEWSERVER" "$(echo "$out" | head -1)" "dokploy_ensure_server prints the new serverId"
+assert_eq "yes" "$(echo "$out" | grep '^POST server.create ' | grep -q '"ipAddress": "100.64.0.8"' && echo yes)" "dokploy_ensure_server creates a missing server"
+out=$(des_run pixel-7-podroid 100.64.0.11 100.64.0.9)
+assert_eq "3RzoxeV75giJGcgX3ueCM" "$(echo "$out" | head -1)" "dokploy_ensure_server prints an existing serverId"
+assert_eq "yes" "$(echo "$out" | grep '^POST server.update ' | grep -q '"ipAddress": "100.64.0.11"' && echo yes)" "dokploy_ensure_server updates a changed IP"
+assert_eq "" "$(des_run pixel-7-podroid 100.64.0.9 100.64.0.9 | grep '^POST')" "dokploy_ensure_server leaves a matching server alone"
+
+# --- dokploy_setup_until_ready: run Dokploy's server setup only when validate says not ready, then wait ---
+dsr_run() { # <validate bodies, one per call, space separated: r=ready n=notready> → "rc=<exit>" then the logged POSTs
+  local d rc; d=$(mktemp -d); printf '%s\n' $1 > "$d/answers"
+  cat > "$d/curl" <<STUB
+#!/bin/bash
+m=GET; url=""
+while [ \$# -gt 0 ]; do case "\$1" in -X) m=\$2; shift ;; http*) url=\$1 ;; esac; shift; done
+path=\${url#*/api/}; path=\${path%%\?*}
+[ "\$m" = POST ] && { echo "POST \$path" >> "$d/posts"; echo '{}'; exit 0; }
+a=\$(head -1 "$d/answers"); [ "\$(wc -l < "$d/answers")" -gt 1 ] && sed -i 1d "$d/answers"
+[ "\$a" = r ] && echo '{"isMainDirectoryInstalled":true,"traefik":{"version":"3.7.16","enabled":true}}' || echo '{"isMainDirectoryInstalled":false}'
+STUB
+  chmod +x "$d/curl"
+  (DOKPLOY_TOKEN=x DOKPLOY_SETUP_POLL=0 DOKPLOY_SETUP_TRIES=3 PATH="$d:$PATH" dokploy_setup_until_ready SID >/dev/null 2>&1); rc=$?
+  echo "rc=$rc"; cat "$d/posts" 2>/dev/null; rm -rf "$d"
+}
+out=$(dsr_run "r")
+assert_eq "rc=0" "$(echo "$out" | head -1)" "dokploy_setup_until_ready passes a server that is already ready"
+assert_eq "" "$(echo "$out" | grep '^POST')" "dokploy_setup_until_ready does not re-run setup on a ready server"
+out=$(dsr_run "n n r")
+assert_eq "rc=0" "$(echo "$out" | head -1)" "dokploy_setup_until_ready waits until setup finishes"
+assert_eq "POST server.setup" "$(echo "$out" | grep '^POST')" "dokploy_setup_until_ready runs setup once on a server that is not ready"
+assert_eq "rc=1" "$(dsr_run "n" | head -1)" "dokploy_setup_until_ready fails when setup never completes"
+
+# --- node_authorized_keys: Dokploy's deploy key and the operator's key, for every node's root ---
+nak_run() { # <operator key file name or "none"> → node_authorized_keys output, then "rc=<exit>"
+  local d out rc; d=$(mktemp -d); mkdir -p "$d/bin" "$d/home/.ssh"
+  [ "$1" != none ] && echo "ssh-ed25519 OPERATORKEY nick@laptop" > "$d/home/.ssh/$1"
+  printf '#!/bin/bash\necho %q\n' '[{"sshKeyId":"other","publicKey":"ssh-ed25519 WRONG x"},{"sshKeyId":"46etDVagTkjFQka2nEbhV","publicKey":"ssh-ed25519 DOKPLOYKEY dokploy\n"}]' > "$d/bin/curl"
+  chmod +x "$d/bin/curl"
+  out=$(HOME="$d/home" DOKPLOY_TOKEN=x PATH="$d/bin:$PATH" bash -c 'source bin/lib.sh; node_authorized_keys' 2>/dev/null); rc=$?
+  printf '%s\nrc=%s\n' "$out" "$rc"; rm -rf "$d"
+}
+assert_eq $'ssh-ed25519 DOKPLOYKEY dokploy\nssh-ed25519 OPERATORKEY nick@laptop\nrc=0' "$(nak_run id_ed25519.pub)" "node_authorized_keys prints Dokploy's key, then the operator's"
+assert_eq "ssh-ed25519 OPERATORKEY nick@laptop" "$(nak_run id_rsa.pub | sed -n 2p)" "node_authorized_keys falls back to the operator's id_rsa.pub"
+assert_eq "rc=1" "$(nak_run none | tail -1)" "node_authorized_keys fails without an operator key"

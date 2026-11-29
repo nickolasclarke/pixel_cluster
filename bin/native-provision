@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# native-provision — make a rooted LineageOS phone that runs the Docker kernel (issue #3) a native Dokploy
+# node. Sets up an Alpine chroot under /data/docker-node with dockerd, containerd and sshd on 2222, keeps
+# Docker's storage on an ext4 loop image, and installs native/docker-node as a Magisk service.d hook so it
+# all comes back at boot. Registers <android node>-native with Dokploy at the phone's Android Tailscale
+# address and runs Dokploy's setup.
+# Idempotent: re-run to repair. The loop image holding every container is never re-created once it exists.
+#
+# Usage: bin/native-provision <adb-serial | host:port>
+# Needs: adbd running as root (Developer options > Rooted debugging, then `adb root`), the phone's Tailscale
+# app logged in, the phone in pins/phones, and the dokploy CLI logged in.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck disable=SC1091
+source bin/lib.sh
+
+case "${1:-}" in -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; "") die "usage: bin/native-provision <adb-serial | host:port>" ;; esac
+ADB_TARGET=$1
+adb -s "$ADB_TARGET" get-state >/dev/null 2>&1 || die "adb cannot see $ADB_TARGET"
+rsh() { adb -s "$ADB_TARGET" shell "$@"; }
+step() { echo "== $*"; log "$*"; }
+NODE_DIR=/data/docker-node; ROOT=$NODE_DIR/root; IMG=$NODE_DIR/docker.ext4; IMG_SIZE=64G
+HOOK=/data/adb/service.d/docker-node.sh
+ALPINE=https://mirrors.aliyun.com/alpine/latest-stable/releases/aarch64
+CHROOT="chroot $ROOT /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root"
+
+step "0 root"
+[ "$(rsh id -u | tr -d '\r')" = 0 ] || die "adbd is not root: turn on Rooted debugging, then: adb -s $ADB_TARGET root"
+
+step "1 alpine rootfs"
+if rsh test -x "$ROOT/bin/busybox"; then echo "   present"; else
+  CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/pixel_cluster/alpine; mkdir -p "$CACHE"
+  curl -sSf -m 60 -o "$CACHE/latest-releases.yaml" "$ALPINE/latest-releases.yaml" || die "cannot fetch $ALPINE/latest-releases.yaml"
+  read -r FILE SUM < <(alpine_minirootfs_entry "$CACHE/latest-releases.yaml") || die "no minirootfs in $ALPINE/latest-releases.yaml"
+  [ -f "$CACHE/$FILE" ] || curl -sSf -m 600 -o "$CACHE/$FILE" "$ALPINE/$FILE" || die "cannot download $FILE"
+  verify_sha256 "$CACHE/$FILE" "$SUM" || die "$FILE does not match its published sha256 (deleted)"
+  adb -s "$ADB_TARGET" push "$CACHE/$FILE" /data/local/tmp/minirootfs.tar.gz >>"$LOG_FILE"
+  rsh "mkdir -p $ROOT && tar xzf /data/local/tmp/minirootfs.tar.gz -C $ROOT && rm /data/local/tmp/minirootfs.tar.gz"
+  rsh "sed -i 's#https\?://dl-cdn.alpinelinux.org#https://mirrors.aliyun.com#' $ROOT/etc/apk/repositories"
+  echo "   unpacked $FILE"
+fi
+
+step "2 docker storage ($IMG_SIZE sparse ext4 loop image)"
+if rsh test -f "$IMG"; then echo "   present (never re-created)"; else
+  rsh "truncate -s $IMG_SIZE $IMG && mke2fs -q -t ext4 -F $IMG" || die "could not create $IMG"
+  echo "   created $IMG"
+fi
+
+step "3 boot hook and mounts"
+adb -s "$ADB_TARGET" push native/docker-node "$HOOK" >>"$LOG_FILE"
+rsh chmod 755 "$HOOK"
+rsh "$HOOK mount" || die "docker-node mount failed"
+
+step "4 packages"
+rsh "$CHROOT apk add -q docker containerd runc iptables ip6tables openssh-server bash curl" >>"$LOG_FILE" 2>&1 \
+  || die "apk add failed in the chroot (see $LOG_FILE)"
+
+step "5 docker and sshd config"
+adb -s "$ADB_TARGET" push native/daemon.json "$ROOT/etc/docker/daemon.json" >>"$LOG_FILE"
+KEYS=$(mktemp); trap 'rm -f "$KEYS"' EXIT
+node_authorized_keys > "$KEYS"
+rsh "mkdir -p $ROOT/root/.ssh && chmod 700 $ROOT/root/.ssh"
+adb -s "$ADB_TARGET" push "$KEYS" "$ROOT/root/.ssh/authorized_keys" >>"$LOG_FILE"
+rsh "chmod 600 $ROOT/root/.ssh/authorized_keys"
+rsh "mkdir -p $ROOT/etc/ssh/sshd_config.d && printf 'Port $GUEST_SSH_PORT\nPermitRootLogin prohibit-password\nPasswordAuthentication no\n' > $ROOT/etc/ssh/sshd_config.d/dokploy.conf"
+rsh "$CHROOT ssh-keygen -A" >>"$LOG_FILE" 2>&1
+
+step "6 services"
+rsh "$HOOK up" || die "docker-node up failed"
+
+step "7 dokploy server"
+SERIAL=$(adb_real_serial "$ADB_TARGET"); MODEL=$(rsh getprop ro.product.model | tr -d '\r')
+ANDROID=$(android_node_name "$(phone_node_name "$MODEL" "$SERIAL" pins/phones)"); NAME="$ANDROID-native"
+TS_JSON=$(mktemp); trap 'rm -f "$KEYS" "$TS_JSON"' EXIT; tailscale status --json > "$TS_JSON"
+IP=$(node_ip_by_hostname "$TS_JSON" "$ANDROID") || die "the phone's Android node $ANDROID is not on the tailnet"
+SID=$(dokploy_ensure_server "$NAME" "$IP" "$GUEST_SSH_PORT" "$MODEL $SERIAL native Docker (chroot)")
+dokploy_setup_until_ready "$SID"
+echo "$NAME $IP $SID validated"
+echo "log: $LOG_FILE"

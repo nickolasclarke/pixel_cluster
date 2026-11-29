@@ -130,6 +130,28 @@ dk_get() { # <path?query>
 dk_post() { # <path> <json-body>
   curl -sf -m 600 -X POST -H "x-api-key: $(dokploy_token)" -H 'Content-Type: application/json' -d "$2" "$DOKPLOY_URL/api/$1"
 }
+DOKPLOY_SSHKEY_ID="46etDVagTkjFQka2nEbhV"   # Dokploy ssh key "pixel_6", installed in every node
+dokploy_ensure_server() { # <name> <ip> <port> <description> → serverId. Creates the deploy server (root,
+  # DOKPLOY_SSHKEY_ID) when Dokploy has none by that name, updates its IP when it moved, else leaves it.
+  # What it did goes to stderr; setup and validate stay with the caller.
+  local servers sid cur fields
+  servers=$(mktemp); dk_get server.all > "$servers" || { rm -f "$servers"; die "cannot list Dokploy servers"; }
+  sid=$(find_server_id "$servers" "$1"); rm -f "$servers"
+  fields=$(python3 -I -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "description": sys.argv[4], "ipAddress": sys.argv[2],
+    "port": int(sys.argv[3]), "username": "root", "sshKeyId": sys.argv[5], "serverType": "deploy"})[1:-1])' "$1" "$2" "$3" "$4" "$DOKPLOY_SSHKEY_ID")
+  if [ -z "$sid" ]; then
+    sid=$(dk_post server.create "{$fields}" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["serverId"])')
+    echo "   created server $sid" >&2
+  else
+    cur=$(dk_get "server.one?serverId=$sid" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["ipAddress"])')
+    if [ "$cur" != "$2" ]; then
+      # the REST server.update needs every field, including serverType (runbook)
+      dk_post server.update "{\"serverId\": \"$sid\", $fields}" >/dev/null
+      echo "   updated server IP $cur -> $2" >&2
+    else echo "   server exists: $sid" >&2; fi
+  fi
+  echo "$sid"
+}
 
 # --- phone-status helpers ---
 
@@ -263,4 +285,36 @@ config_missing() { # <fragment-file> <dotconfig-file> → CONFIG_* names the fra
 kernel_matches_base() { # <kernel-version-string> <source-sha> → yes|no: the base boot.img's kernel was built
   # from this commit (LineageOS appends -g<first 12 of the sha> to the version)
   case "$1" in *"-g${2:0:12}"*) echo yes ;; *) echo no ;; esac
+}
+
+# --- native nodes: Docker in an Alpine chroot ---
+alpine_minirootfs_entry() { # <latest-releases.yaml> → "<file> <sha256>" of the minirootfs, or exit 1
+  python3 -I - "$1" <<'PY'
+import re, sys
+for block in open(sys.argv[1]).read().split("\n-\n"):
+    if re.search(r"^\s*flavor: alpine-minirootfs\s*$", block, re.M):
+        f = re.search(r"^\s*file: (\S+)", block, re.M); s = re.search(r"^\s*sha256: ([0-9a-f]{64})", block, re.M)
+        if f and s: print(f.group(1), s.group(1)); sys.exit(0)
+sys.exit(1)
+PY
+}
+dokploy_setup_until_ready() { # <serverId> — validate (the Dokploy box sshes into the node); when its main
+  # directory or traefik is missing, run server.setup (async on Dokploy's side) and poll until both are up.
+  # Exit 1 if validate cannot reach the node or setup never completes.
+  local tries=${DOKPLOY_SETUP_TRIES:-90} poll=${DOKPLOY_SETUP_POLL:-10} v
+  v=$(dk_get "server.validate?serverId=$1") || die "dokploy cannot ssh to server $1 (validate failed)"
+  dokploy_server_ready "$v" && return 0
+  echo "   running dokploy setup (apk on the China mirror takes minutes)" >&2
+  dk_post server.setup "{\"serverId\":\"$1\"}" >/dev/null || true
+  for _ in $(seq 1 "$tries"); do sleep "$poll"; dokploy_server_ready "$(dk_get "server.validate?serverId=$1")" && return 0; done
+  die "dokploy setup did not complete; check the server's deployments in Dokploy"
+}
+dokploy_public_key() { # → the public half of Dokploy's deploy key (DOKPLOY_SSHKEY_ID)
+  dk_get sshKey.all | python3 -I -c 'import sys,json; print([k for k in json.load(sys.stdin) if k["sshKeyId"]==sys.argv[1]][0]["publicKey"].strip())' "$DOKPLOY_SSHKEY_ID"
+}
+operator_public_key() { # → this laptop's key, which every node also trusts for root
+  cat ~/.ssh/id_ed25519.pub 2>/dev/null || cat ~/.ssh/id_rsa.pub 2>/dev/null || die "no ~/.ssh/id_ed25519.pub or id_rsa.pub: the operator key is installed in every node"
+}
+node_authorized_keys() { # → a node's /root/.ssh/authorized_keys: Dokploy's key, then the operator's
+  dokploy_public_key && operator_public_key
 }
