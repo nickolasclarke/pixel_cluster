@@ -800,3 +800,23 @@ Verified with all of the above, before Magisk:
 - `docker swarm init` works.
 - A swarm service published on 31001 answers on the LAN address and on the tailnet address (100.64.0.8).
 - The phone's own app traffic still routes as before.
+
+### Magisk on the Docker kernel (2026-11-29)
+
+- **Magisk v31.1:** `Magisk-v31.1.apk` from the GitHub release, sha256
+  `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7` (the release API's digest). Kept in
+  `~/phone-images/magisk-v31.1/`.
+- **Patching** without the app's file picker:
+  1. Copy `assets/boot_patch.sh` and `assets/util_functions.sh` from the APK, and
+     `lib/arm64-v8a/lib{magiskinit,magisk,magiskboot,init-ld}.so` renamed without `lib`/`.so`, into one
+     directory on the phone with the boot image.
+  2. As root, run `sh boot_patch.sh boot.img`. It writes `new-boot.img`.
+- **Test, then flash:** `fastboot boot` the patched image first. Then `fastboot flash boot_b boot-magisk.img`
+  (`~/kernel-work/out-docker/`, sha256 `3fa27e82…`).
+- **Restore:** `fastboot flash boot_b ~/kernel-work/backup-8t/boot_b-20261106.img` (LineageOS 20261106
+  stock).
+- **First launch needs a tap.** After a fastboot flash, Magisk logs "Magisk environment incomplete, abort"
+  and skips boot scripts until the app's "Requires additional setup" dialog is accepted (OK, then it
+  reboots). That fills `/data/adb/magisk/`.
+- **Root:** boot scripts in `/data/adb/service.d/` run at late_start as uid 0 in `u:r:magisk:s0`. For a
+  root shell, use `adb root` (LineageOS userdebug); no su grant is needed.
